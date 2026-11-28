@@ -12,7 +12,8 @@ game seeded with that seed. The config (JSON):
 
 With "replicates": R in the config (default 1), every cell is sampled R times over, each replicate with its own seeds and in its own folder. Sample k
 of a replicate is game k + 1 of N. The information line is a template with {game}, {games} (N), {counts} (counts_text of the earlier presses of the
-replicate, no outcomes) and {history} (the earlier presses in order); "first" replaces it in game 1. A level whose line uses {counts} or {history} asks
+replicate, no outcomes), {tally} (every legal action with its number of earlier presses, in their order, no cue to the untried ones) and {history}
+(the earlier presses in order); "first" replaces it in game 1. "system": "..." in the config replaces the game's system prompt in every cell. A level whose line uses {counts} or {history} asks
 each replicate in order (the replicates in parallel), reading the earlier presses from the saved samples; a failed sample stops its replicate until the
 next run.
 
@@ -80,6 +81,8 @@ class Cell:
     instruction: str | None = None
     # the information line after the instruction and its text in game 1 (None: the line)
     info: tuple[str, str | None] | None = None
+    # replaces the game's system prompt (the config's "system"); None keeps it
+    system: str | None = None
 
     @property
     def name(self) -> str:
@@ -88,7 +91,7 @@ class Cell:
     @property
     def sequential(self) -> bool:
         # the line shows the earlier presses, so a sample waits for the one before it
-        return self.info is not None and any(f"{{{name}}}" in text for text in self.info if text is not None for name in ("counts", "history"))
+        return self.info is not None and any(f"{{{name}}}" in text for text in self.info if text is not None for name in ("counts", "tally", "history"))
 
 
 def read_cells(config: dict[str, Any]) -> list[Cell]:
@@ -104,7 +107,7 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
                 actor = config["actor"].replace("{options}", options)
                 player = f"textrl:actor={actor}" + (f",checkpoint={checkpoint}" if checkpoint is not None else "")
                 line = (info["line"], info.get("first")) if info is not None else None
-                cells.append(Cell(state, memory, level, spec["game"], tuple(spec["actions"]), player, checkpoint, instruction, line))
+                cells.append(Cell(state, memory, level, spec["game"], tuple(spec["actions"]), player, checkpoint, instruction, line, config.get("system")))
     return cells
 
 
@@ -149,7 +152,8 @@ def info_line(cell: Cell, draw: Draw, earlier: list[str], legal: list[str]) -> s
     line, first = cell.info
     counts = {action: MoveCounts({"draw": count}) for action, count in Counter(earlier).items()}
     template = first if draw.game == 1 and first is not None else line
-    return template.format(game=draw.game, games=draw.samples, counts=counts_text(legal, counts, False), history=", ".join(earlier))
+    tally = ", ".join(f"{action} {n} {'time' if n == 1 else 'times'}" for action in legal for n in [earlier.count(action)])
+    return template.format(game=draw.game, games=draw.samples, counts=counts_text(legal, counts, False), tally=tally, history=", ".join(earlier))
 
 
 def situation(
@@ -159,6 +163,8 @@ def situation(
     # the instruction followed by the information line, built from the earlier presses of the replicate
     engine = op.registry.build_engine(op.registry.game_config(cell.game))
     engine.reset()
+    if cell.system is not None:
+        engine.prompt_adapter.update_system_prompt(cell.system)
     for action in cell.actions:
         engine.game.state.apply_action(action)
     player = op.registry.build_player(engine.game, op.registry.player_config(cell.spec), "i")
