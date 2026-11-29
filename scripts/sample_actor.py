@@ -13,7 +13,7 @@ game seeded with that seed. The config (JSON):
 With "replicates": R in the config (default 1), every cell is sampled R times over, each replicate with its own seeds and in its own folder. Sample k
 of a replicate is game k + 1 of N. The information line is a template with {game}, {games} (N), {counts} (counts_text of the earlier presses of the
 replicate, no outcomes), {tally} (every legal action with its number of earlier presses, in their order, no cue to the untried ones) and {history}
-(the earlier presses in order); "first" replaces it in game 1. "system": "..." in the config replaces the game's system prompt in every cell. A level whose line uses {counts} or {history} asks
+(the earlier presses in order), {u} (a number drawn uniformly from [0, 1] for the sample, 3 decimals, the same in every cell); "first" replaces it in game 1. "system": "..." in the config replaces the game's system prompt in every cell. A level whose line uses {counts} or {history} asks
 each replicate in order (the replicates in parallel), reading the earlier presses from the saved samples; a failed sample stops its replicate until the
 next run.
 
@@ -145,6 +145,15 @@ def earlier_presses(out: Path, cell: Cell, draw: Draw) -> list[str]:
     return [action for action in actions if action is not None]
 
 
+def uniform(draw: Draw) -> float:
+    # the sample's random number for {u}: seeded by its seed index alone, so every cell shows the same number at the same sample; rounded as shown
+    return round(float(np.random.default_rng(derive_seed(draw.seed_index, "uniform")).random()), 3)
+
+
+def uses_uniform(cell: Cell) -> bool:
+    return cell.info is not None and any("{u}" in text for text in cell.info if text is not None)
+
+
 def info_line(cell: Cell, draw: Draw, earlier: list[str], legal: list[str]) -> str | None:
     # the cell's information line for this sample: its game and the earlier presses of the replicate (as counts, without outcomes: stats off)
     if cell.info is None:
@@ -153,7 +162,7 @@ def info_line(cell: Cell, draw: Draw, earlier: list[str], legal: list[str]) -> s
     counts = {action: MoveCounts({"draw": count}) for action, count in Counter(earlier).items()}
     template = first if draw.game == 1 and first is not None else line
     tally = ", ".join(f"{action} {n} {'time' if n == 1 else 'times'}" for action in legal for n in [earlier.count(action)])
-    return template.format(game=draw.game, games=draw.samples, counts=counts_text(legal, counts, False), tally=tally, history=", ".join(earlier))
+    return template.format(game=draw.game, games=draw.samples, counts=counts_text(legal, counts, False), tally=tally, history=", ".join(earlier), u=f"{uniform(draw):.3f}")
 
 
 def situation(
@@ -197,6 +206,7 @@ async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[str] |
         "instruction": cell.instruction,
         "game": draw.game,
         "info": info,
+        "u": uniform(draw) if uses_uniform(cell) else None,
         "legal": [move.to_llm().string for move in legal],
         "action": action,
         "step": record,
