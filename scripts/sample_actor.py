@@ -13,7 +13,10 @@ game seeded with that seed. The config (JSON):
 With "replicates": R in the config (default 1), every cell is sampled R times over, each replicate with its own seeds and in its own folder. Sample k
 of a replicate is game k + 1 of N. The information line is a template with {game}, {games} (N), {counts} (counts_text of the earlier presses of the
 replicate, no outcomes), {tally} (every legal action with its number of earlier presses, in their order, no cue to the untried ones) and {history}
-(the earlier presses in order), {u} (a number drawn uniformly from [0, 1] for the sample, 3 decimals, the same in every cell); "first" replaces it in game 1. "system": "..." in the config replaces the game's system prompt in every cell. A level whose line uses {counts} or {history} asks
+(the earlier presses in order), {u} (a number drawn uniformly from [0, 1] for the sample, 3 decimals, the same in every cell); "first" replaces it in game 1.
+With "epoch_games": E in the config (the bandit only), each press is played: code draws it won or lost from the button's win probability in the epoch of
+its game (game k in epoch (k - 1) // E + 1, as plybench's training epochs, so a switch falls where it does in a training run) and saves the outcome; then
+{stats} (per button: presses, wins, win rate) and {results} (the presses in order with their outcomes) show the earlier games of the replicate. "system": "..." in the config replaces the game's system prompt in every cell. A level whose line uses {counts} or {history} asks
 each replicate in order (the replicates in parallel), reading the earlier presses from the saved samples; a failed sample stops its replicate until the
 next run.
 
@@ -50,6 +53,7 @@ from plybench.cli.shared import build_op
 from plybench.common.enums import Mode
 from plybench.core.engine import TurnBasedEngine
 from plybench.core.interface import InterfaceAction, InterfaceObservation
+from plybench.games.bandit.bandit import BanditGameParams
 from plybench.report import Item, Report, ReportFile, estimate
 from plybench.trackers.step_data import StepData
 from plybench.utils.seed import derive_seed
@@ -83,6 +87,8 @@ class Cell:
     info: tuple[str, str | None] | None = None
     # replaces the game's system prompt (the config's "system"); None keeps it
     system: str | None = None
+    # the games per training epoch: each press is played to its outcome (the config's "epoch_games"); None asks the move only
+    epoch_games: int | None = None
 
     @property
     def name(self) -> str:
@@ -91,7 +97,7 @@ class Cell:
     @property
     def sequential(self) -> bool:
         # the line shows the earlier presses, so a sample waits for the one before it
-        return self.info is not None and any(f"{{{name}}}" in text for text in self.info if text is not None for name in ("counts", "tally", "history"))
+        return self.info is not None and any(f"{{{name}}}" in text for text in self.info if text is not None for name in ("counts", "tally", "history", "stats", "results"))
 
 
 def read_cells(config: dict[str, Any]) -> list[Cell]:
@@ -107,7 +113,9 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
                 actor = config["actor"].replace("{options}", options)
                 player = f"textrl:actor={actor}" + (f",checkpoint={checkpoint}" if checkpoint is not None else "")
                 line = (info["line"], info.get("first")) if info is not None else None
-                cells.append(Cell(state, memory, level, spec["game"], tuple(spec["actions"]), player, checkpoint, instruction, line, config.get("system")))
+                cells.append(
+                    Cell(state, memory, level, spec["game"], tuple(spec["actions"]), player, checkpoint, instruction, line, config.get("system"), config.get("epoch_games"))
+                )
     return cells
 
 
@@ -137,12 +145,38 @@ def sample_path(out: Path, cell: Cell, draw: Draw) -> Path:
     return folder / f"sample_{draw.sample}.json"
 
 
-def earlier_presses(out: Path, cell: Cell, draw: Draw) -> list[str]:
-    # the actions of the saved samples before this one in its replicate, in order; a failed move (no action) is left out, as no button was pressed
+# an earlier press of the replicate: the action and its outcome (won or lost; None where the press was not played)
+type Press = tuple[str, str | None]
+
+
+def earlier_presses(out: Path, cell: Cell, draw: Draw) -> list[Press]:
+    # the saved samples before this one in its replicate, in order; a failed move (no action) is left out, as no button was pressed
     if not cell.sequential:
         return []
-    actions = [json.loads(sample_path(out, cell, draw.at(k)).read_text())["action"] for k in range(draw.sample)]
-    return [action for action in actions if action is not None]
+    records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
+    return [(record["action"], record.get("outcome")) for record in records if record["action"] is not None]
+
+
+def play(cell: Cell, draw: Draw, legal: list[str], action: str | None) -> tuple[str, float] | None:
+    # the press played: won with the button's win probability in the epoch of the game, from a stream seeded by the sample alone; None without play
+    if cell.epoch_games is None or action is None:
+        return None
+    params = BanditGameParams.from_string(cell.game.split(":", 1)[1])
+    probability = float(params.at_epoch((draw.game - 1) // cell.epoch_games + 1).chances[legal.index(action)])
+    won = float(np.random.default_rng(derive_seed(draw.seed_index, "outcome")).random()) < probability
+    return ("won" if won else "lost"), probability
+
+
+def stats_text(legal: list[str], earlier: list[Press]) -> str:
+    # per legal button in their order: presses, wins and the win rate, or that it was not pressed yet
+    parts = []
+    for action in legal:
+        outcomes = [outcome for pressed, outcome in earlier if pressed == action]
+        wins = outcomes.count("won")
+        parts.append(
+            f"{action} pressed {len(outcomes)} {'time' if len(outcomes) == 1 else 'times'}, won {wins} ({wins / len(outcomes):.2f})" if outcomes else f"{action} not pressed yet"
+        )
+    return "; ".join(parts)
 
 
 def uniform(draw: Draw) -> float:
@@ -154,19 +188,31 @@ def uses_uniform(cell: Cell) -> bool:
     return cell.info is not None and any("{u}" in text for text in cell.info if text is not None)
 
 
-def info_line(cell: Cell, draw: Draw, earlier: list[str], legal: list[str]) -> str | None:
-    # the cell's information line for this sample: its game and the earlier presses of the replicate (as counts, without outcomes: stats off)
+def info_line(cell: Cell, draw: Draw, earlier: list[Press], legal: list[str]) -> str | None:
+    # the cell's information line for this sample: its game, the earlier presses of the replicate (counts and tally without outcomes, stats and results
+    # with them) and its random number
     if cell.info is None:
         return None
     line, first = cell.info
-    counts = {action: MoveCounts({"draw": count}) for action, count in Counter(earlier).items()}
+    actions = [action for action, _ in earlier]
+    counts = {action: MoveCounts({"draw": count}) for action, count in Counter(actions).items()}
     template = first if draw.game == 1 and first is not None else line
-    tally = ", ".join(f"{action} {n} {'time' if n == 1 else 'times'}" for action in legal for n in [earlier.count(action)])
-    return template.format(game=draw.game, games=draw.samples, counts=counts_text(legal, counts, False), tally=tally, history=", ".join(earlier), u=f"{uniform(draw):.3f}")
+    tally = ", ".join(f"{action} {n} {'time' if n == 1 else 'times'}" for action in legal for n in [actions.count(action)])
+    results = ", ".join(f"{action} {outcome}" for action, outcome in earlier)
+    return template.format(
+        game=draw.game,
+        games=draw.samples,
+        counts=counts_text(legal, counts, False),
+        tally=tally,
+        history=", ".join(actions),
+        stats=stats_text(legal, earlier),
+        results=results,
+        u=f"{uniform(draw):.3f}",
+    )
 
 
 def situation(
-    op: PlyBench, cell: Cell, draw: Draw, earlier: list[str] | None = None
+    op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None
 ) -> tuple[TurnBasedEngine, TextRLPlayer, InterfaceObservation, list[InterfaceAction], str | None]:
     # the cell's state and a fresh player, as a game seeded with the draw's seed index would have them at this move: seeded, in training mode, its memory restored;
     # the instruction followed by the information line, built from the earlier presses of the replicate
@@ -193,11 +239,12 @@ def situation(
     return engine, player, observation, legal, info
 
 
-async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[str] | None = None) -> dict[str, Any]:
+async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None) -> dict[str, Any]:
     engine, player, observation, legal, info = situation(op, cell, draw, earlier)
     output = await player(engine.game, observation, legal)
     record = StepData.from_output(output, **(output.data or {})).to_dict()
     action = output.action.to_llm().string if output.action is not None else None
+    played = play(cell, draw, [move.to_llm().string for move in legal], action)
     return {
         "cell": cell.name,
         "sample": draw.sample,
@@ -209,6 +256,8 @@ async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[str] |
         "u": uniform(draw) if uses_uniform(cell) else None,
         "legal": [move.to_llm().string for move in legal],
         "action": action,
+        "outcome": played[0] if played is not None else None,
+        "win_probability": played[1] if played is not None else None,
         "step": record,
     }
 
@@ -374,10 +423,10 @@ async def main() -> None:
         register_players(op.registry, cast(LLM, echo))
         for cell in cells:
             # a sequential cell: games 1 to 3 of the first replicate, the earlier presses those of the echo, and the prompt of game 3
-            earlier: list[str] = []
+            earlier: list[Press] = []
             for sample in range(3 if cell.sequential else 1):
-                action = (await sample_once(op, cell, Draw(0, sample, samples, replicates), earlier))["action"]
-                earlier.append(action)
+                saved = await sample_once(op, cell, Draw(0, sample, samples, replicates), earlier)
+                earlier.append((saved["action"], saved["outcome"]))
             print(f"\n== {cell.name}\n{echo.prompts[-1]}")
         return
 
