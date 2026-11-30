@@ -1,7 +1,7 @@
 """Part A of the exploration experiment: sample the TextRL actor many times in one fixed state, with a fixed memory and an exploration level, and compare
 the distributions of its actions.
 
-A cell is a state (a game and the OpenSpiel actions from its start, chance included), a memory (a checkpoint of the TextRL player, or none) and a level
+A cell is a state (a game and the OpenSpiel actions from its start, chance included), a memory (a checkpoint of the TextRL player, a text, or none) and a level
 (the actor's options, e.g. `,explore=generic` or `,counts=results`, put into the config's actor spec; or {"options": "...", "instruction": "..."}, which
 also shows a free instruction line after the notes, in training; with "info": {"line": "...", "first": "..."} an information line follows it). Every cell is sampled with the seeds 0..N-1,
 the same seeds in every cell, in training mode (the mode the instruction and the counts are shown in); a sample is one move of the player, as in a
@@ -25,7 +25,9 @@ With "replay": true the earlier presses of the replicate are fed to the player b
 (the counts the actor's counts=results shows; a level's "window": N feeds only the last N) and, for a tabular critic, into its action values (all of
 them, in order; the critic's step size sets how fast it forgets). A level's "player": ",critic=..." adds to the player's spec. "system": "..." in the config replaces the actor's frame (its system prompt) in every cell. A level whose line uses {counts} or {history} asks
 each replicate in order (the replicates in parallel), reading the earlier presses from the saved samples; a failed sample stops its replicate until the
-next run.
+next run. A memory {"notes": "...", "levels": [...]} in place of a checkpoint writes the text as the actor's entry at the state's key (synthetic notes;
+each sample records them). "first_seed": S in the config starts the seeds at S (default 0), for fresh samples of states asked before; not with played
+presses (the reference policies read the outcome numbers from 0).
 
 Each sample is saved as its own file, <out>/<state>_<memory>_<level>/sample_<k>.json (replicate_<r>/sample_<k>.json with replicates) (the action, the context and the guidance shown, the prompt,
 the reasoning and the output), and a saved sample is not asked again, so a stopped run continues. A plyservice scripts job: --check --json prints
@@ -69,6 +71,7 @@ from plyllm.response import OutputText
 
 from plyagents.textrl.actors.llm import LLMActor
 from plyagents.textrl.critics.tabular import TabularCritic
+from plyagents.textrl.model.memory import Entry, KeyedMemory
 from plyagents.textrl.model.table import Sample, TableUpdate
 from plyagents.textrl.player import TextRLPlayer
 from plyagents.textrl.register import register_players
@@ -103,6 +106,8 @@ class Cell:
     # the earlier presses fed to the player's record and critic before each sample (the config's "replay"); the level's window for the record
     replay: bool = False
     replay_window: int | None = None
+    # the actor's entry at the state's key, given as text (the memory's "notes"; synthetic); None: the checkpoint's, or none
+    notes: str | None = None
 
     @property
     def plays(self) -> bool:
@@ -127,6 +132,8 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
     for state, spec in config["states"].items():
         for memory, setup in spec["memories"].items():
             checkpoint = Path(setup["checkpoint"]) if setup.get("checkpoint") else None
+            if checkpoint is not None and setup.get("notes") is not None:
+                raise ValueError(f"memory {memory!r} of state {state!r} has both a checkpoint and notes")
             for level in setup["levels"]:
                 value = config["levels"][level]
                 options, instruction = (value, None) if isinstance(value, str) else (value.get("options", ""), value.get("instruction"))
@@ -152,6 +159,7 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
                         int(config.get("window", 20)),
                         bool(config.get("replay", False)),
                         value.get("window") if isinstance(value, dict) else None,
+                        setup.get("notes"),
                     )
                 )
     return cells
@@ -164,6 +172,8 @@ class Draw:
     sample: int
     samples: int
     replicates: int = 1
+    # the first seed index (the config's "first_seed")
+    offset: int = 0
 
     @property
     def game(self) -> int:
@@ -171,11 +181,11 @@ class Draw:
 
     @property
     def seed_index(self) -> int:
-        # replicate 0 has the seeds 0..N-1 of a run without replicates, every later replicate the next N
-        return self.replicate * self.samples + self.sample
+        # replicate 0 has the seeds 0..N-1 of a run without replicates, every later replicate the next N; all shifted by the offset
+        return self.offset + self.replicate * self.samples + self.sample
 
     def at(self, sample: int) -> Draw:
-        return Draw(self.replicate, sample, self.samples, self.replicates)
+        return Draw(self.replicate, sample, self.samples, self.replicates, self.offset)
 
 
 def sample_path(out: Path, cell: Cell, draw: Draw) -> Path:
@@ -328,6 +338,10 @@ def situation(
     player.initialize_policy(engine.game, engine.prompt_adapter)
     pid = engine.game.get_player()
     observation = engine.observation_class.from_openspiel(engine.game.get_observation(pid), engine.interface_transformer)
+    if cell.notes is not None:
+        if not isinstance(player.actor, LLMActor):
+            raise SystemExit(f"{cell.name}: notes need the LLM actor")
+        player.actor.memory = KeyedMemory({player.key(observation): Entry(cell.notes)})
     if cell.replay:
         replay(player, player.key(observation), earlier or [], cell.replay_window)
         if cell.replay_window is not None and isinstance(player.actor, LLMActor):
@@ -351,6 +365,8 @@ async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press]
         "replicate": draw.replicate,
         "spec": cell.spec,
         "instruction": cell.instruction,
+        "notes": cell.notes,
+        "synthetic_notes": cell.notes is not None,
         "game": draw.game,
         "info": info,
         "u": uniform(draw) if uses_uniform(cell) else None,
@@ -576,7 +592,10 @@ async def main() -> None:
 
     op = build_op(concurrency=args.concurrency)
     samples, replicates = int(config["samples"]), int(config.get("replicates", 1))
-    planned = [(cell, Draw(r, k, samples, replicates)) for cell in cells for r in range(replicates) for k in range(samples)]
+    first = int(config.get("first_seed", 0))
+    if first and any(cell.plays for cell in cells):
+        raise SystemExit("first_seed with played presses: the reference policies read the outcome numbers from seed 0")
+    planned = [(cell, Draw(r, k, samples, replicates, first)) for cell in cells for r in range(replicates) for k in range(samples)]
     left = [(cell, draw) for cell, draw in planned if not sample_path(args.out, cell, draw).exists()]
 
     if args.check:
@@ -597,7 +616,7 @@ async def main() -> None:
             # a sequential cell: games 1 to 3 of the first replicate, the earlier presses those of the echo, and the prompt of game 3
             earlier: list[Press] = []
             for sample in range(3 if cell.sequential else 1):
-                saved = await sample_once(op, cell, Draw(0, sample, samples, replicates), earlier)
+                saved = await sample_once(op, cell, Draw(0, sample, samples, replicates, first), earlier)
                 earlier.append((saved["action"], saved["outcome"]))
             print(f"\n== {cell.name}\n{echo.prompts[-1]}")
         return
