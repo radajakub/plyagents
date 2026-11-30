@@ -6,7 +6,7 @@ from enum import Enum
 from types import UnionType
 from typing import Any
 
-from plyagents.textrl.actors import llm as llm_actor
+from plyagents.textrl.actors import prompt as actor_prompt
 from plyagents.textrl.actors.build import ACTORS
 from plyagents.textrl.apply import compress, rewrite
 from plyagents.textrl.apply.build import APPLIES
@@ -17,7 +17,7 @@ from plyagents.textrl.configs.model import ModelSpec
 from plyagents.textrl.configs.presets import preset_defines, preset_description, preset_names, preset_spec
 from plyagents.textrl.critics import llm as llm_critic
 from plyagents.textrl.critics.build import CRITICS
-from plyagents.textrl.enums import ActorType, ExploreLevel
+from plyagents.textrl.enums import ActorType, ExploreLevel, FrameLevel
 from plyagents.textrl.losses import llm_actor as actor_loss
 from plyagents.textrl.losses import llm_critic as critic_loss
 from plyagents.textrl.losses import llm_joint as joint_loss
@@ -86,15 +86,19 @@ TEXTS: dict[str, str] = {
     "actor/llm/budget": "The entry budget B in characters. Empty: lessons are only appended, never shortened or cut.",
     "actor/llm/scheduler": "The step size alpha of a write into the actor's memory.",
     "actor/llm/apply": "How a lesson is written into the actor's entry.",
-    "actor/llm/explore": "An exploration instruction in the prompt, in training only, on a line of its own after the notes.",
-    "actor/llm/explore=off": "No instruction.",
-    "actor/llm/explore=generic": "A general reason to try an action it is unsure about.",
-    "actor/llm/explore=memory": "Asks it to judge from its notes which actions it is still unsure about, and whether trying one is worth it.",
-    "actor/llm/counts": "Counts computed by code at the situation, in the prompt after the notes (a control: statistics by code, not by the LLM).",
+    "actor/llm/explore": "An exploration line in the prompt, in training only, after the experience block.",
+    "actor/llm/explore=off": "No line.",
+    "actor/llm/explore=generic": "A general reason to try a move it is unsure about.",
+    "actor/llm/counts": "Counts computed by code at the situation, in the experience block (a control: statistics by code, not by the LLM).",
     "actor/llm/counts=off": "No counts.",
-    "actor/llm/counts=counts": "How often each move was tried here, in training only.",
-    "actor/llm/counts=request": "The counts and a request to consider the moves tried rarely or not yet, in training only.",
-    "actor/llm/counts=stats": "The counts and the mean outcome of each move, in training and evaluation.",
+    "actor/llm/counts=results": "The games of each move here by result and the share won, in training and evaluation.",
+    "actor/llm/frame": "The system prompt in training; evaluation always uses the eval frame.",
+    "actor/llm/frame=online": "Learning in which every game counts: win as many games as possible in total.",
+    "actor/llm/frame=train": "Learning before evaluation: wins while learning do not count, only the play after learning.",
+    "actor/llm/frame=eval": "No learning frame: every game is played for its best outcome, in training as in evaluation.",
+    "actor/llm/values": "The critic's estimate of each move here, with its number of updates, in the experience block.",
+    "actor/llm/change": "A line in training that the game may change over time.",
+    "actor/llm/number": "A uniform random number in [0, 1] in training and evaluation, from the move's seed, offered if it needs one.",
     "actor/llm/backward": "The backward pass: turns a lesson into the text written to the actor's entry.",
     "actor/tabular": "A table Q(z, a) per situation, starting at 0; the selector picks from it. Learns Q <- Q + beta (y - Q) for every step with a move.",
     "actor/tabular/target": "The target y the table learns toward.",
@@ -275,17 +279,21 @@ EXAMPLE = (
     " loses. The notes are made up; the prompt around them is the code's."
 )
 
-# the sentences of each component's prompt and of its options, by key as TEXTS; the LLM actor's prompt itself is plybench's llm player's
+# the sentences of each component's prompt and of its options, by key as TEXTS; the LLM actor's user message is plybench's llm player's with its own lines
 SENTENCES: dict[str, tuple[Sentence, ...]] = {
-    "actor/llm": (Sentence("LABEL", llm_actor.LABEL, "before the notes, in the user message between the situation and the legal moves"),),
-    "actor/llm/explore=generic": (Sentence("EXPLORE[generic]", llm_actor.EXPLORE[ExploreLevel.GENERIC], "after the notes, in training"),),
-    "actor/llm/explore=memory": (Sentence("EXPLORE[memory]", llm_actor.EXPLORE[ExploreLevel.MEMORY], "after the notes, in training"),),
-    "actor/llm/counts=counts": (Sentence("counts_text", llm_actor.counts_text(list(LEGAL), {RED: RECORD}, False), "after the notes, in training (example counts)"),),
-    "actor/llm/counts=request": (
-        Sentence("counts_text", llm_actor.counts_text(list(LEGAL), {RED: RECORD}, False), "after the notes, in training (example counts)"),
-        Sentence("REQUEST", llm_actor.REQUEST, "after the counts, in training"),
+    "actor/llm": (
+        Sentence("FRAMES[eval]", actor_prompt.FRAMES[FrameLevel.EVAL], "the system prompt in evaluation, whatever the frame"),
+        Sentence("EXPERIENCE", actor_prompt.EXPERIENCE, "the label of the experience block, in the user message between the situation and the legal moves"),
+        Sentence("FIRST_TIME", actor_prompt.FIRST_TIME, "the experience block where the values or results shown say the situation was never visited"),
     ),
-    "actor/llm/counts=stats": (Sentence("counts_text", llm_actor.counts_text(list(LEGAL), {RED: RECORD}, True), "after the notes, in training and evaluation (example counts)"),),
+    "actor/llm/explore=generic": (Sentence("EXPLORE[generic]", actor_prompt.EXPLORE[ExploreLevel.GENERIC], "after the experience block, in training"),),
+    "actor/llm/counts=results": (Sentence("results_text", actor_prompt.results_text(list(LEGAL), {RED: RECORD}), "in the experience block, after `Results: ` (example counts)"),),
+    "actor/llm/frame=online": (Sentence("FRAMES[online]", actor_prompt.FRAMES[FrameLevel.ONLINE], "the system prompt in training"),),
+    "actor/llm/frame=train": (Sentence("FRAMES[train]", actor_prompt.FRAMES[FrameLevel.TRAIN], "the system prompt in training"),),
+    "actor/llm/frame=eval": (Sentence("FRAMES[eval]", actor_prompt.FRAMES[FrameLevel.EVAL], "the system prompt in training too"),),
+    "actor/llm/values": (Sentence("values_text", actor_prompt.values_text(list(LEGAL), {RED: (0.43, 7)}), "in the experience block (example values)"),),
+    "actor/llm/change": (Sentence("CHANGE", actor_prompt.CHANGE, "after the experience block, in training"),),
+    "actor/llm/number": (Sentence("NUMBER", actor_prompt.NUMBER.format(number=0.322), "after the change line, in training and evaluation (example number)"),),
     "apply/compress": (
         Sentence("SYSTEM", compress.SYSTEM),
         Sentence("PROMPT", compress.PROMPT, "when the old entry does not fit (1 - alpha) B"),
@@ -316,7 +324,7 @@ MODEL = ModelSpec.from_string("gemini:gemini-3.5-flash-lite")
 
 
 def _step() -> TextRLStep:
-    return TextRLStep(KEY, RED, 0, "", LEGAL, (0, 1), f"{llm_actor.LABEL}\n{ACTOR_NOTES}", None, REASONING)
+    return TextRLStep(KEY, RED, 0, "", LEGAL, (0, 1), f"{actor_prompt.EXPERIENCE}\n{ACTOR_NOTES}", None, REASONING)
 
 
 def _q_assessment() -> Assessment:

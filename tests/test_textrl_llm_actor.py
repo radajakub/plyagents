@@ -24,12 +24,13 @@ from plyllm import LLM, LLMConfig
 from scripted import ScriptedLLM, steps
 
 from plyagents.textrl.actors.build import ACTORS
-from plyagents.textrl.actors.llm import EXPLORE, LABEL, REQUEST, LLMActor, LLMActorParams, counts_text
+from plyagents.textrl.actors.llm import LLMActor, LLMActorParams
+from plyagents.textrl.actors.prompt import CHANGE, EXPERIENCE, EXPLORE, FIRST_TIME, FRAMES
 from plyagents.textrl.apply.truncate import TruncateApply
 from plyagents.textrl.backward.base import Backward
 from plyagents.textrl.backward.identity import IdentityBackward
 from plyagents.textrl.configs.model import ModelSpec
-from plyagents.textrl.enums import CountsLevel, ExploreLevel
+from plyagents.textrl.enums import CountsLevel, ExploreLevel, FrameLevel
 from plyagents.textrl.model.assessment import Assessment
 from plyagents.textrl.model.counts import MoveCounts
 from plyagents.textrl.model.feedback import StepFeedback
@@ -55,14 +56,14 @@ def _actor(stub: ScriptedLLM, memory: bool = True, explore: ExploreLevel = Explo
     return LLMActor(cast(LLM, stub), MODEL, ObservationType.ACTIONS, TextStrategy(), memory, None, ConstantScheduler(0.25), TruncateApply(), explore, counts)
 
 
-def _situation(engine, training: bool = False, counts: dict[str, MoveCounts] | None = None) -> Situation:
+def _situation(engine, training: bool = False, counts: dict[str, MoveCounts] | None = None, values: dict[str, tuple[float, int]] | None = None) -> Situation:
     os_observation = engine.game.get_observation(0)
     observation = engine.observation_class.from_openspiel(os_observation, engine.interface_transformer)
     legal = [engine.action_class.from_openspiel(move, engine.interface_transformer) for move in engine.game.get_legal_moves(0)]
-    return Situation("start", observation, legal, [action.to_llm().string for action in legal], 0, os_observation.state, True, training, counts or {})
+    return Situation("start", observation, legal, [action.to_llm().string for action in legal], 0, os_observation.state, True, training, counts or {}, values or {})
 
 
-def test_with_an_empty_memory_the_prompt_is_the_llm_players(tic_tac_toe):
+def test_with_an_empty_memory_the_user_message_is_the_llm_players(tic_tac_toe):
     stub, reference = _scripted(), _scripted()
     actor = _actor(stub)
     actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
@@ -71,7 +72,8 @@ def test_with_an_empty_memory_the_prompt_is_the_llm_players(tic_tac_toe):
     adapter = tic_tac_toe.prompt_adapter.for_observation_type(actor.observation)
     asyncio.run(LLMPlayer.move(cast(LLM, reference), MODEL.config, adapter, TextStrategy(), situation.observation, situation.legal, label="llm"))
 
-    assert stub.prompts == reference.prompts
+    # the user message adds nothing; the system prompt is the actor's frame (here the eval frame: the situation is not in training)
+    assert stub.prompts == reference.prompts and stub.systems == [FRAMES[FrameLevel.EVAL]]
     assert output.action is not None and not (output.data or {}).get("context")
     # a seeded game sends a seed
     assert stub.seeds[0] is not None
@@ -85,8 +87,8 @@ def test_the_entry_is_read_between_the_state_and_the_legal_moves(tic_tac_toe):
     output = asyncio.run(actor.act(_situation(tic_tac_toe), Greedy(), np.random.default_rng(0)))
 
     prompt = stub.prompts[0]
-    assert prompt.index("You play as first player") < prompt.index(f"{LABEL}\ntake the centre") < prompt.index("legal moves are")
-    assert (output.data or {})["context"] == f"{LABEL}\ntake the centre"
+    assert prompt.index("You play as first player") < prompt.index(f"{EXPERIENCE}\ntake the centre") < prompt.index("legal moves are")
+    assert (output.data or {})["context"] == f"{EXPERIENCE}\ntake the centre"
 
 
 def test_without_memory_it_reads_and_writes_nothing(tic_tac_toe, calls):
@@ -95,7 +97,7 @@ def test_without_memory_it_reads_and_writes_nothing(tic_tac_toe, calls):
     actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
     actor.memory = KeyedMemory({"start": Entry("take the centre")})
     asyncio.run(actor.act(_situation(tic_tac_toe), Greedy(), np.random.default_rng(0)))
-    assert LABEL not in stub.prompts[0]
+    assert EXPERIENCE not in stub.prompts[0]
     assert asyncio.run(actor.propose([TextRLStep("start", "<C2R2>", 0, "s")], [Assessment(None, "")], 1.0, [StepFeedback("good", "", "take it")], calls)) is None
 
 
@@ -140,70 +142,47 @@ def _played(n: int, wins: int) -> MoveCounts:
     return counts
 
 
-def test_the_counts_text_lists_the_tried_actions_in_legal_order_then_the_untried():
-    counts = {"<b>": _played(3, 2), "<a>": _played(1, 1)}
-    actions = ["<a>", "<b>", "<c>", "<d>"]
-    assert counts_text(actions, counts, stats=False) == "Tried here before: <a> (once), <b> (3 times). Not tried yet: <c>, <d>."
-    assert counts_text(actions, counts, stats=True) == "Results here so far: <a>: tried once, mean outcome +1.00; <b>: tried 3 times, mean outcome +0.33. Not tried yet: <c>, <d>."
-    assert counts_text(actions, {}, stats=False) == "Not tried yet: <a>, <b>, <c>, <d>."
-
-
-def test_in_training_the_counts_the_request_and_the_instruction_follow_the_notes(tic_tac_toe):
+def test_in_training_the_results_the_notes_and_the_lines_come_in_order(tic_tac_toe):
     stub = _scripted()
-    actor = _actor(stub, explore=ExploreLevel.MEMORY, counts=CountsLevel.REQUEST)
+    actor = _actor(stub, explore=ExploreLevel.GENERIC, counts=CountsLevel.RESULTS)
+    actor.prompt.instruction = "Press <C1R1> with probability 0.2."
     actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
     actor.memory = KeyedMemory({"start": Entry("take the centre")})
     output = asyncio.run(actor.act(_situation(tic_tac_toe, training=True, counts={"<C2R2>": _played(2, 1)}), Greedy(), np.random.default_rng(0)))
 
     prompt = stub.prompts[0]
-    notes, counts = prompt.index(f"{LABEL}\ntake the centre"), prompt.index("Tried here before: <C2R2> (2 times).")
-    assert notes < counts < prompt.index(REQUEST) < prompt.index(EXPLORE[ExploreLevel.MEMORY]) < prompt.index("legal moves are")
-    # the step's context is what was read from the memory, as the feedback is shown it; the guidance is kept beside it
+    results, notes = prompt.index("Results: <C1R1> — not tried;"), prompt.index("take the centre")
+    assert "<C2R2> — 2 times, 1 win, 1 loss (0.50 won)" in prompt
+    assert prompt.index(EXPERIENCE) < results < notes < prompt.index(EXPLORE[ExploreLevel.GENERIC]) < prompt.index(actor.prompt.instruction) < prompt.index("legal moves are")
+    # the step's context is the experience block, as the feedback is shown it; the lines are kept beside it, by part
     data = output.data or {}
-    assert data["context"] == f"{LABEL}\ntake the centre" and data["guidance"].startswith("Tried here before:") and data["guidance"].endswith(EXPLORE[ExploreLevel.MEMORY])
+    assert data["context"].startswith(EXPERIENCE) and data["context"].endswith("take the centre") and data["guidance"].endswith(actor.prompt.instruction)
+    assert data["guidance_parts"] == {"explore": EXPLORE[ExploreLevel.GENERIC], "change": None, "number": None, "instruction": actor.prompt.instruction}
 
 
-def test_a_free_instruction_follows_the_explore_text_in_training_only(tic_tac_toe):
-    line = "Press <C1R1> with probability 0.2."
-    for training in (True, False):
-        stub = _scripted()
-        actor = _actor(stub, explore=ExploreLevel.GENERIC)
-        actor.instruction = line
-        actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
-        output = asyncio.run(actor.act(_situation(tic_tac_toe, training=training), Greedy(), np.random.default_rng(0)))
-        parts = (output.data or {})["guidance_parts"]
-        if training:
-            assert stub.prompts[0].index(EXPLORE[ExploreLevel.GENERIC]) < stub.prompts[0].index(line) < stub.prompts[0].index("legal moves are")
-            assert parts["instruction"] == line
-        else:
-            assert line not in stub.prompts[0] and parts["instruction"] is None
+def test_in_evaluation_the_results_stay_and_the_training_lines_go(tic_tac_toe):
+    stub = _scripted()
+    actor = _actor(stub, explore=ExploreLevel.GENERIC, counts=CountsLevel.RESULTS)
+    actor.prompt.instruction = "Press <C1R1> with probability 0.2."
+    actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
+    output = asyncio.run(actor.act(_situation(tic_tac_toe, training=False, counts={"<C2R2>": _played(2, 1)}), Greedy(), np.random.default_rng(0)))
+    prompt = stub.prompts[0]
+    assert "<C2R2> — 2 times, 1 win, 1 loss (0.50 won)" in prompt and EXPLORE[ExploreLevel.GENERIC] not in prompt and actor.prompt.instruction not in prompt
+    assert "guidance" not in (output.data or {}) and (output.data or {})["guidance_parts"]["instruction"] is None
 
 
-def test_in_evaluation_only_the_statistics_are_shown(tic_tac_toe):
-    for counts, shown in ((CountsLevel.COUNTS, False), (CountsLevel.REQUEST, False), (CountsLevel.STATS, True)):
-        stub, reference = _scripted(), _scripted()
-        actor = _actor(stub, explore=ExploreLevel.GENERIC, counts=counts)
-        actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
-        situation = _situation(tic_tac_toe, training=False, counts={"<C2R2>": _played(2, 1)})
-        output = asyncio.run(actor.act(situation, Greedy(), np.random.default_rng(0)))
-        assert EXPLORE[ExploreLevel.GENERIC] not in stub.prompts[0] and REQUEST not in stub.prompts[0]
-        assert ("Results here so far: <C2R2>: tried 2 times, mean outcome +0.00." in stub.prompts[0]) == shown
-        if not shown:
-            # nothing is added: the prompt is the llm player's, as with every option off
-            adapter = tic_tac_toe.prompt_adapter.for_observation_type(actor.observation)
-            asyncio.run(LLMPlayer.move(cast(LLM, reference), MODEL.config, adapter, TextStrategy(), situation.observation, situation.legal, label="llm"))
-            assert stub.prompts == reference.prompts and "guidance" not in (output.data or {})
-
-
-def test_the_new_options_leave_existing_configs_unchanged_and_round_trip():
+def test_the_options_round_trip_and_the_removed_values_are_refused():
     plain = "llm[model=metacentrum:gpt-oss-120b,budget=400]"
     assert ACTORS.config(plain).to_string() == plain and ACTORS.config(plain).path_suffix == ACTORS.config(plain).path_suffix
-    config = ACTORS.config("llm[model=metacentrum:gpt-oss-120b,memory=False,explore=memory,counts=stats]")
+    config = ACTORS.config("llm[model=metacentrum:gpt-oss-120b,memory=False,explore=generic,counts=results]")
     params = config.params
-    assert isinstance(params, LLMActorParams) and params.explore is ExploreLevel.MEMORY and params.counts is CountsLevel.STATS
+    assert isinstance(params, LLMActorParams) and params.explore is ExploreLevel.GENERIC and params.counts is CountsLevel.RESULTS and params.frame is FrameLevel.TRAIN
     assert ACTORS.config(config.to_string()) == config and config.path_suffix != ACTORS.config("llm[model=metacentrum:gpt-oss-120b,memory=False]").path_suffix
-    with pytest.raises(ValueError, match="Invalid explore or counts"):
-        ACTORS.config("llm[model=metacentrum:gpt-oss-120b,counts=often]")
+    for removed in ("counts=stats", "counts=request", "explore=memory"):
+        with pytest.raises(ValueError, match="Invalid explore or counts"):
+            ACTORS.config(f"llm[model=metacentrum:gpt-oss-120b,{removed}]")
+    with pytest.raises(ValueError, match="Invalid frame"):
+        ACTORS.config("llm[model=metacentrum:gpt-oss-120b,frame=off]")
 
 
 def test_the_collection_builds_the_llm_actor_and_needs_a_model(services):
@@ -319,25 +298,24 @@ def _bandit_prompts(tmp_path, monkeypatch, actor: str) -> list[str]:
 
 def _red(prompt: str) -> int:
     # how often the prompt says red was pressed; 0 when it lists no result
-    match = re.search(r"<button:red>(?:: tried | \()(once|\d+ times)", prompt)
+    match = re.search(r"<button:red> — (once|\d+ times)", prompt)
     return 0 if match is None else 1 if match.group(1) == "once" else int(match.group(1).split()[0])
 
 
-def test_the_statistics_shown_at_each_game_are_the_training_games_before_it(tmp_path, monkeypatch):
-    # H-stats: no memory, the statistics as the context, in training and in the test games; the test games add nothing to the counts
-    prompts = _bandit_prompts(tmp_path, monkeypatch, "llm[model=metacentrum:gpt-oss-120b,memory=False,counts=stats]")
+def test_the_results_shown_at_each_game_are_the_training_games_before_it(tmp_path, monkeypatch):
+    # H-stats: no memory, the results as the experience, in training and in the test games; the test games add nothing to the counts
+    prompts = _bandit_prompts(tmp_path, monkeypatch, "llm[model=metacentrum:gpt-oss-120b,memory=False,counts=results]")
     # epoch 0: 2 tests; epoch 1: 3 training, 2 tests; epoch 2: 3 training, 2 tests
     assert [_red(prompt) for prompt in prompts] == [0, 0, 0, 1, 2, 3, 3, 3, 4, 5, 6, 6]
-    assert "Not tried yet: <button:red>, <button:blue>" in prompts[0] and "Not tried yet: <button:blue>, <button:green>" in prompts[-1]
-    assert LABEL not in "".join(prompts)
+    assert FIRST_TIME in prompts[0] and "<button:blue> — not tried" in prompts[-1] and FIRST_TIME not in prompts[-1]
 
 
-def test_the_counts_and_the_instruction_are_shown_only_in_training(tmp_path, monkeypatch):
-    prompts = _bandit_prompts(tmp_path, monkeypatch, "llm[model=metacentrum:gpt-oss-120b,explore=generic,counts=counts]")
+def test_the_explore_line_is_shown_only_in_training_and_the_results_in_both(tmp_path, monkeypatch):
+    prompts = _bandit_prompts(tmp_path, monkeypatch, "llm[model=metacentrum:gpt-oss-120b,explore=generic,counts=results]")
     # epoch 0: tests 0-1; epoch 1: training 2-4, tests 5-6; epoch 2: training 7-9, tests 10-11
     training = [2, 3, 4, 7, 8, 9]
     for index, prompt in enumerate(prompts):
-        assert (EXPLORE[ExploreLevel.GENERIC] in prompt) == (index in training) and ("Not tried yet:" in prompt) == (index in training)
+        assert (EXPLORE[ExploreLevel.GENERIC] in prompt) == (index in training) and EXPERIENCE in prompt
     assert [_red(prompts[index]) for index in training] == [0, 1, 2, 3, 4, 5]
 
 
@@ -377,7 +355,7 @@ def test_a_training_run_records_what_each_component_read_wrote_and_was_shown(tmp
     step = next(step for step in games[1]["steps"] if "key" in step.get("data", {}))
     [read] = step["data"]["read"]
     assert read["memory"] == "actor" and read["key"] == step["data"]["key"] and read["score"] is None and {"found", "text", "visits", "writes"} <= set(read)
-    assert step["data"]["guidance_parts"] == {"counts": None, "request": None, "explore": None} and "counts" in step["data"]
+    assert step["data"]["guidance_parts"] == {"explore": None, "change": None, "number": None} and "counts" in step["data"]
     assert step["model_string"] == "stub" and step["model_options"]["reasoning_effort"] is None and step["extracted"]
 
     # each update: the assessment of every step and the feedback, once; every write names its steps, its share and the call that shortened it
@@ -463,3 +441,108 @@ def test_a_trained_game_prints_its_moves_learning_and_memory(tmp_path, monkeypat
     ):
         assert shown in text
     assert "read at steps [" in text and "not read or written in this game:" in text
+
+
+def _framed(stub: ScriptedLLM, frame: FrameLevel, **options: bool) -> LLMActor:
+    counts = CountsLevel.RESULTS if options.pop("results", False) else CountsLevel.OFF
+    explore = ExploreLevel.GENERIC if options.pop("explore", False) else ExploreLevel.OFF
+    return LLMActor(cast(LLM, stub), MODEL, ObservationType.ACTIONS, TextStrategy(), True, None, ConstantScheduler(0.25), TruncateApply(), explore, counts, None, frame, **options)
+
+
+def test_the_frame_sets_the_system_prompt_by_mode_and_a_script_can_replace_it(tic_tac_toe):
+    for frame in FrameLevel:
+        for training in (True, False):
+            stub = _scripted()
+            actor = _framed(stub, frame)
+            actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
+            asyncio.run(actor.act(_situation(tic_tac_toe, training=training), Greedy(), np.random.default_rng(0)))
+            assert stub.systems[0] == (FRAMES[frame] if training else FRAMES[FrameLevel.EVAL])
+    # a script's system prompt replaces the frame (sample_actor's "system"), and the game's template is not changed for other players sharing it
+    stub = _scripted()
+    actor = _actor(stub)
+    actor.prompt.system = "You press buttons."
+    actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
+    asyncio.run(actor.act(_situation(tic_tac_toe, training=True), Greedy(), np.random.default_rng(0)))
+    assert stub.systems[0] == "You press buttons." and tic_tac_toe.prompt_adapter.system_prompt not in (*FRAMES.values(), "You press buttons.")
+
+
+def test_the_experience_block_holds_values_results_and_notes_in_order(tic_tac_toe):
+    stub = _scripted()
+    actor = _framed(stub, FrameLevel.ONLINE, values=True, results=True)
+    actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
+    # never visited: one line that says so
+    asyncio.run(actor.act(_situation(tic_tac_toe, training=True), Greedy(), np.random.default_rng(0)))
+    assert f"{EXPERIENCE}\n{FIRST_TIME}" in stub.prompts[0]
+    actor.memory = KeyedMemory({"start": Entry("take the centre")})
+    situation = _situation(tic_tac_toe, training=False, counts={"<C2R2>": _played(4, 3)}, values={"<C2R2>": (0.5, 4)})
+    asyncio.run(actor.act(situation, Greedy(), np.random.default_rng(0)))
+    prompt = stub.prompts[1]
+    value = prompt.index("Estimated value of each move here (from -1 to +1, higher is better): ")
+    results = prompt.index("Results: ")
+    assert prompt.index(EXPERIENCE) < value < results < prompt.index("take the centre") < prompt.index("legal moves are")
+    assert "<C2R2> +0.50 (4 times)" in prompt and "<C2R2> — 4 times, 3 wins, 1 loss (0.75 won)" in prompt and "<C1R1> not tried" in prompt
+    assert FIRST_TIME not in prompt
+
+
+def test_counts_and_values_not_shown_do_not_reach_the_prompt(tic_tac_toe):
+    hidden = {"counts": {"<C2R2>": _played(4, 3)}, "values": {"<C2R2>": (0.5, 4)}}
+    # no source on: no experience block, visited or not
+    stub = _scripted()
+    actor = _framed(stub, FrameLevel.ONLINE)
+    actor.reads_memory = False
+    actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
+    for situation in (_situation(tic_tac_toe, training=True), _situation(tic_tac_toe, training=True, **hidden)):
+        asyncio.run(actor.act(situation, Greedy(), np.random.default_rng(0)))
+    assert all(EXPERIENCE not in prompt for prompt in stub.prompts)
+    # the memory alone, its entry empty: no block either (an empty entry does not say the key is new), whatever the hidden counts and values say
+    stub = _scripted()
+    actor = _framed(stub, FrameLevel.ONLINE)
+    actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
+    asyncio.run(actor.act(_situation(tic_tac_toe, training=True, **hidden), Greedy(), np.random.default_rng(0)))
+    assert EXPERIENCE not in stub.prompts[0] and FIRST_TIME not in stub.prompts[0]
+
+
+def test_explore_and_change_are_shown_in_training_only_and_the_number_in_both(tic_tac_toe):
+    for training in (True, False):
+        stub = _scripted()
+        actor = _framed(stub, FrameLevel.ONLINE, explore=True, change=True, number=True)
+        actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
+        output = asyncio.run(actor.act(_situation(tic_tac_toe, training=training), Greedy(), np.random.default_rng(0)))
+        shown = [
+            EXPLORE[ExploreLevel.GENERIC] in stub.prompts[0],
+            CHANGE in stub.prompts[0],
+            "A number drawn uniformly at random from [0, 1], if you need one: " in stub.prompts[0],
+        ]
+        assert shown == [training, training, True] and "number" in (output.data or {})
+
+
+def test_the_random_number_comes_from_the_move_seed_and_leaves_the_llm_seed_unchanged(tic_tac_toe):
+    numbers, seeds = [], []
+    for number in (True, True, False):
+        stub = _scripted()
+        actor = _framed(stub, FrameLevel.ONLINE, number=number)
+        actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
+        output = asyncio.run(actor.act(_situation(tic_tac_toe, training=True), Greedy(), np.random.default_rng(7)))
+        numbers.append((output.data or {}).get("number"))
+        seeds.append(stub.seeds[0])
+    # the same game seed gives the same number, and the LLM gets the same seed with and without it
+    assert numbers[0] == numbers[1] is not None and 0.0 <= numbers[0] <= 1.0 and numbers[2] is None
+    assert seeds[0] == seeds[1] == seeds[2] is not None
+    assert f"if you need one: {numbers[0]:.3f}." in _scripted_prompt(tic_tac_toe, 7)
+
+
+def _scripted_prompt(engine, seed: int) -> str:
+    stub = _scripted()
+    actor = _framed(stub, FrameLevel.ONLINE, number=True)
+    actor.initialize(engine.game, engine.prompt_adapter)
+    asyncio.run(actor.act(_situation(engine, training=True), Greedy(), np.random.default_rng(seed)))
+    return stub.prompts[0]
+
+
+def test_the_frame_options_round_trip():
+    with pytest.raises(ValueError, match="Invalid frame"):
+        ACTORS.config("llm[model=metacentrum:gpt-oss-120b,frame=sometimes]")
+    config = ACTORS.config("llm[model=metacentrum:gpt-oss-120b,counts=results,frame=online,values=True,change=True,number=True]")
+    assert ACTORS.config(config.to_string()) == config
+    params = config.params
+    assert isinstance(params, LLMActorParams) and params.frame is FrameLevel.ONLINE and params.values and params.change and params.number

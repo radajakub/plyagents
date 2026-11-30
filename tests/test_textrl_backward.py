@@ -17,7 +17,8 @@ from plybench.player.output_strategies import TextStrategy
 from plyllm import LLM, LLMConfig
 from scripted import ScriptedLLM
 
-from plyagents.textrl.actors.llm import LABEL, LLMActor, LLMActorParams
+from plyagents.textrl.actors.llm import LLMActor, LLMActorParams
+from plyagents.textrl.actors.prompt import EXPERIENCE
 from plyagents.textrl.apply.base import lesson_share
 from plyagents.textrl.apply.truncate import TruncateApply
 from plyagents.textrl.backward.build import BACKWARDS
@@ -82,12 +83,12 @@ def test_the_actor_hands_its_backward_pass_what_it_read_thought_and_played_withi
     calls, _, recorded = stub_calls([_written("prefer <C2R2>")])
     actor = LLMActor(cast(LLM, None), MODEL, ObservationType.ACTIONS, TextStrategy(), True, 100, ConstantScheduler(0.25), TruncateApply(), backward=LLMBackward(MODEL, True))
     actor.memory = KeyedMemory({"z": Entry("take a corner", writes=3)})
-    step = TextRLStep("z", "<C1R1>", 0, "s", context=f"{LABEL}\ntake a corner", reasoning="the corner is safe")
+    step = TextRLStep("z", "<C1R1>", 0, "s", context=f"{EXPERIENCE}\ntake a corner", reasoning="the corner is safe")
     update = asyncio.run(actor.propose([step], [Assessment(None, "")], -1.0, [StepFeedback("mistake", "lost", "the corner lost")], calls))
 
     prompt = recorded[0].prompt_message
     # the entry without the label the prompt put before it; the share alpha B that the write leaves the new text
-    assert "The notes the agent read here:\ntake a corner\n" in prompt and LABEL not in prompt and "the corner is safe" in prompt
+    assert "The notes the agent read here:\ntake a corner\n" in prompt and EXPERIENCE not in prompt and "the corner is safe" in prompt
     assert f"at most {lesson_share(Entry(writes=3), ConstantScheduler(0.25), 100)} characters" in prompt and lesson_share(Entry(writes=3), ConstantScheduler(0.25), 100) == 25
     assert update is not None and [(write.key, write.lesson) for write in update.writes] == [("z", "prefer <C2R2>")]
 

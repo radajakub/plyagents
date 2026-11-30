@@ -15,3 +15,7 @@ class Critic[U: ComponentUpdate](Block[U]):
     @abstractmethod
     async def assess(self, steps: list[TextRLStep], calls: Calls) -> list[Assessment]:
         raise NotImplementedError
+
+    def action_estimates(self, key: str) -> dict[str, tuple[float, int]]:
+        # the critic's Q(key, a) of the moves it has an estimate of, with the number of updates; none for a critic without action values
+        return {}

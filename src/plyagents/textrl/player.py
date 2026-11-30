@@ -139,7 +139,18 @@ class TextRLPlayer(LearnablePlayer[TextRLUpdate]):
         os_observation = observation.os_observation
         actions = [action.to_llm().string for action in legal_moves]
         key = self.key(observation)
-        situation = Situation(key, observation, legal_moves, actions, os_observation.player, os_observation.state, self.seeded, self.mode == Mode.TRAIN, self.reference.before(key))
+        situation = Situation(
+            key,
+            observation,
+            legal_moves,
+            actions,
+            os_observation.player,
+            os_observation.state,
+            self.seeded,
+            self.mode == Mode.TRAIN,
+            self.reference.before(key),
+            self.critic.action_estimates(key),
+        )
 
         # run the act method of the actor
         output = await self.actor.act(situation, self.selectors[self.mode], self.rng)

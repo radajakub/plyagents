@@ -109,7 +109,10 @@ Each subsection lists the types of one role, and for each type its parameters wi
 The actor chooses the move during the game (its forward pass). It is the only component used in evaluation.
 
 **`llm`**: an LLM plays the move with its memory entry for the key as context. It learns through a textual memory $M$,
-one entry per key. It ignores `train_selector` and `eval_selector` on purpose: the LLM chooses the move itself, and no
+one entry per key. The prompt: the frame as the system prompt; in the user message, the game's rules and state, the
+experience block ("From your earlier experience in this situation:" with the values, the results and the notes switched
+on; "You have not been in this situation before." where the values or results shown are empty and there are no notes),
+the optional lines (explore, change, number), then the legal moves and the output format. It ignores `train_selector` and `eval_selector` on purpose: the LLM chooses the move itself, and no
 external selector is injected into an LLM component.
 
 | Param         | Default               | What it does                                                                                                                                                                                                                                                                         |
@@ -121,8 +124,12 @@ external selector is injected into an LLM component.
 | `budget`      | none                  | The entry budget $B$ in characters. None: lessons are only appended, never shortened or cut.                                                                                                                                                                                         |
 | `scheduler`   | `constant[beta=0.25]` | The step size $\alpha$ of a write ([§3.6](#36-scheduler)).                                                                                                                                                                                                                           |
 | `apply`       | `truncate`            | How a gradient is written into the entry ([§3.5](#35-apply)).                                                                                                                                                                                                                        |
-| `explore`     | `off`                 | An exploration instruction in training: `off`; `generic` ("trying an action you are unsure about can teach you more…"); `memory` ("judge from your notes … which actions you are still unsure about").                                                                               |
-| `counts`      | `off`                 | The reference counts at the key in the prompt: `off`; `counts` (how often each move was tried, training only); `request` (the counts and "consider the actions tried rarely or not yet", training only); `stats` (the counts and mean outcome per move, in training and evaluation). |
+| `explore`     | `off`                 | The explore line in training, after the experience block: `off`; `generic` ("Trying a move you are unsure about can teach you more than playing the one that looks best."). |
+| `counts`      | `off`                 | The reference counts at the key, in the experience block, in training and evaluation: `off`; `results` (each move's games by result and the share won). |
+| `frame`       | `train`               | The system prompt in training: `online` (every game counts: win as many as possible in total), `train` (only the play after learning counts) or `eval` ("Choose the move that gives the best outcome in this game.": no learning frame). Evaluation always uses `eval`. |
+| `values`      | `false`               | The critic's estimate of each move at the key with its number of updates, in the experience block (empty for a critic without action values). |
+| `change`      | `false`               | A line in training: "The game may change over time." |
+| `number`      | `false`               | A uniform random number in [0, 1], in training and evaluation, from the move's seed (the LLM seeds stay the same). |
 | `backward`    | `identity`            | The backward pass ([§3.4](#34-backward)).                                                                                                                                                                                                                                            |
 
 **`tabular`**: a table $Q(z, a)$ per key, starting at 0; the selector picks from it. Learns
@@ -448,10 +455,10 @@ and its result appended to the entry, no judgement:
 actor=llm,feedback=log
 ```
 
-**Summary statistics in the prompt** (H-stats): the counts and the mean outcome per move, no memory:
+**Summary statistics in the prompt** (H-stats): each move's games by result and the share won, no memory:
 
 ```
-actor=llm[memory=false,counts=stats]
+actor=llm[memory=false,counts=results]
 ```
 
 **Verbal reflection after each episode** (in the spirit of Reflexion, Shinn et al. 2023, _verify_). One LLM call per
@@ -549,10 +556,10 @@ and `update_every=K` in the training config.
 
 **The first TAC design** (one joint loss per game). Preset `joint`, kept to compare with the earlier results.
 
-**Exploration by text.** An instruction and the counts in the actor's prompt in training, on any of the designs:
+**Exploration by text.** The explore line in training and the counts in the experience block, on any of the designs:
 
 ```
-actor=llm[explore=memory,counts=request],critic=llm_q,actor_loss=llm,critic_loss=llm
+actor=llm[explore=generic,counts=results],critic=llm_q,actor_loss=llm,critic_loss=llm
 ```
 
 ### 5.5 What cannot be built yet

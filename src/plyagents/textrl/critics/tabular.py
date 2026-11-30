@@ -42,6 +42,9 @@ class TabularCritic(TableBlock, Critic[TableUpdate]):
         estimates = self.actions.get(step.key, Table()).estimates
         return tuple(estimates[action].value if action in estimates else None for action in step.legal)
 
+    def action_estimates(self, key: str) -> dict[str, tuple[float, int]]:
+        return {action: (estimate.value, estimate.count) for action, estimate in self.actions.get(key, Table()).estimates.items()}
+
     async def assess(self, steps: list[TextRLStep], calls: Calls) -> list[Assessment]:
         values = [self.table.get(step.key).value for step in steps]
         return [Assessment(value, f"value {value:+.2f}", self._action_values(step)) for step, value in zip(steps, values)]

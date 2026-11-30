@@ -2,7 +2,7 @@
 the distributions of its actions.
 
 A cell is a state (a game and the OpenSpiel actions from its start, chance included), a memory (a checkpoint of the TextRL player, or none) and a level
-(the actor's options, e.g. `,explore=memory` or `,counts=request`, put into the config's actor spec; or {"options": "...", "instruction": "..."}, which
+(the actor's options, e.g. `,explore=generic` or `,counts=results`, put into the config's actor spec; or {"options": "...", "instruction": "..."}, which
 also shows a free instruction line after the notes, in training; with "info": {"line": "...", "first": "..."} an information line follows it). Every cell is sampled with the seeds 0..N-1,
 the same seeds in every cell, in training mode (the mode the instruction and the counts are shown in); a sample is one move of the player, as in a
 game seeded with that seed. The config (JSON):
@@ -11,12 +11,19 @@ game seeded with that seed. The config (JSON):
      "states": {"<state>": {"game": "bandit:...", "actions": [], "memories": {"M0": {"checkpoint": null, "levels": ["I0", "I1"]}}}}}
 
 With "replicates": R in the config (default 1), every cell is sampled R times over, each replicate with its own seeds and in its own folder. Sample k
-of a replicate is game k + 1 of N. The information line is a template with {game}, {games} (N), {counts} (counts_text of the earlier presses of the
-replicate, no outcomes), {tally} (every legal action with its number of earlier presses, in their order, no cue to the untried ones) and {history}
+of a replicate is game k + 1 of N. The information line is a template with {game}, {games} (N), {counts} (the earlier presses of the replicate per
+button, the untried ones last, no outcomes), {tally} (every legal action with its number of earlier presses, in their order, no cue to the untried ones) and {history}
 (the earlier presses in order), {u} (a number drawn uniformly from [0, 1] for the sample, 3 decimals, the same in every cell); "first" replaces it in game 1.
 With "epoch_games": E in the config (the bandit only), each press is played: code draws it won or lost from the button's win probability in the epoch of
 its game (game k in epoch (k - 1) // E + 1, as plybench's training epochs, so a switch falls where it does in a training run) and saves the outcome; then
-{stats} (per button: presses, wins, win rate) and {results} (the presses in order with their outcomes) show the earlier games of the replicate. "system": "..." in the config replaces the game's system prompt in every cell. A level whose line uses {counts} or {history} asks
+{stats} (per button: presses, wins, win rate) and {results} (the presses in order with their outcomes) show the earlier games of the replicate, {wstats}
+the statistics of its last "window" games (default 20). "schedule": [{"from": 1, "p": [0.8, 0.4]}, {"from": 21, "p": [0.3, 0.7]}, ...] plays the win
+probabilities of the buttons (listed order) from each game on, in place of the game's own (any number of switches; the prompt does not show them). With
+played presses the job report also draws, per state, the share of blue presses (running mean over 5 games) and the cumulative regret per game, the
+replicates of a cell as one series, with UCB1 and epsilon-greedy (0.1), each on all games and on the window, simulated on the same outcome numbers.
+With "replay": true the earlier presses of the replicate are fed to the player before each sample, as its own training would have: into its record
+(the counts the actor's counts=results shows; a level's "window": N feeds only the last N) and, for a tabular critic, into its action values (all of
+them, in order; the critic's step size sets how fast it forgets). A level's "player": ",critic=..." adds to the player's spec. "system": "..." in the config replaces the actor's frame (its system prompt) in every cell. A level whose line uses {counts} or {history} asks
 each replicate in order (the replicates in parallel), reading the earlier presses from the saved samples; a failed sample stops its replicate until the
 next run.
 
@@ -54,14 +61,15 @@ from plybench.common.enums import Mode
 from plybench.core.engine import TurnBasedEngine
 from plybench.core.interface import InterfaceAction, InterfaceObservation
 from plybench.games.bandit.bandit import BanditGameParams
-from plybench.report import Item, Report, ReportFile, estimate
+from plybench.report import Item, Report, ReportFile, estimate, replicate_series
 from plybench.trackers.step_data import StepData
 from plybench.utils.seed import derive_seed
 from plyllm import LLM, LLMResponse, LLMTokens
 from plyllm.response import OutputText
 
-from plyagents.textrl.actors.llm import LLMActor, counts_text
-from plyagents.textrl.model.counts import MoveCounts
+from plyagents.textrl.actors.llm import LLMActor
+from plyagents.textrl.critics.tabular import TabularCritic
+from plyagents.textrl.model.table import Sample, TableUpdate
 from plyagents.textrl.player import TextRLPlayer
 from plyagents.textrl.register import register_players
 
@@ -89,6 +97,16 @@ class Cell:
     system: str | None = None
     # the games per training epoch: each press is played to its outcome (the config's "epoch_games"); None asks the move only
     epoch_games: int | None = None
+    # the win probabilities per button from each game on (the config's "schedule"), in place of the game's; the games of {wstats} (the config's "window")
+    schedule: tuple[tuple[int, tuple[float, ...]], ...] | None = None
+    window: int = 20
+    # the earlier presses fed to the player's record and critic before each sample (the config's "replay"); the level's window for the record
+    replay: bool = False
+    replay_window: int | None = None
+
+    @property
+    def plays(self) -> bool:
+        return self.epoch_games is not None or self.schedule is not None
 
     @property
     def name(self) -> str:
@@ -97,24 +115,44 @@ class Cell:
     @property
     def sequential(self) -> bool:
         # the line shows the earlier presses, so a sample waits for the one before it
-        return self.info is not None and any(f"{{{name}}}" in text for text in self.info if text is not None for name in ("counts", "tally", "history", "stats", "results"))
+        return self.replay or (
+            self.info is not None and any(f"{{{name}}}" in text for text in self.info if text is not None for name in ("counts", "tally", "history", "stats", "wstats", "results"))
+        )
 
 
 def read_cells(config: dict[str, Any]) -> list[Cell]:
     # every state with each of its memories at each of that memory's levels, in the order of the config
     cells = []
+    schedule = tuple((int(entry["from"]), tuple(float(x) for x in entry["p"])) for entry in config["schedule"]) if "schedule" in config else None
     for state, spec in config["states"].items():
         for memory, setup in spec["memories"].items():
             checkpoint = Path(setup["checkpoint"]) if setup.get("checkpoint") else None
             for level in setup["levels"]:
                 value = config["levels"][level]
-                options, instruction = (value, None) if isinstance(value, str) else (value.get("options", ""), value["instruction"])
+                options, instruction = (value, None) if isinstance(value, str) else (value.get("options", ""), value.get("instruction"))
                 info = value.get("info") if isinstance(value, dict) else None
                 actor = config["actor"].replace("{options}", options)
-                player = f"textrl:actor={actor}" + (f",checkpoint={checkpoint}" if checkpoint is not None else "")
+                extra = value.get("player", "") if isinstance(value, dict) else ""
+                player = f"textrl:actor={actor}{extra}" + (f",checkpoint={checkpoint}" if checkpoint is not None else "")
                 line = (info["line"], info.get("first")) if info is not None else None
                 cells.append(
-                    Cell(state, memory, level, spec["game"], tuple(spec["actions"]), player, checkpoint, instruction, line, config.get("system"), config.get("epoch_games"))
+                    Cell(
+                        state,
+                        memory,
+                        level,
+                        spec["game"],
+                        tuple(spec["actions"]),
+                        player,
+                        checkpoint,
+                        instruction,
+                        line,
+                        config.get("system"),
+                        config.get("epoch_games"),
+                        schedule,
+                        int(config.get("window", 20)),
+                        bool(config.get("replay", False)),
+                        value.get("window") if isinstance(value, dict) else None,
+                    )
                 )
     return cells
 
@@ -157,14 +195,61 @@ def earlier_presses(out: Path, cell: Cell, draw: Draw) -> list[Press]:
     return [(record["action"], record.get("outcome")) for record in records if record["action"] is not None]
 
 
-def play(cell: Cell, draw: Draw, legal: list[str], action: str | None) -> tuple[str, float] | None:
-    # the press played: won with the button's win probability in the epoch of the game, from a stream seeded by the sample alone; None without play
-    if cell.epoch_games is None or action is None:
-        return None
+def chances(cell: Cell, game: int) -> list[float]:
+    # the win probability of each button (listed order) in a game: the schedule's from that game on, or the game's in the epoch of the game
+    if cell.schedule is not None:
+        return list(next(p for start, p in reversed(cell.schedule) if start <= game))
     params = BanditGameParams.from_string(cell.game.split(":", 1)[1])
-    probability = float(params.at_epoch((draw.game - 1) // cell.epoch_games + 1).chances[legal.index(action)])
-    won = float(np.random.default_rng(derive_seed(draw.seed_index, "outcome")).random()) < probability
-    return ("won" if won else "lost"), probability
+    return [float(x) for x in params.at_epoch((game - 1) // (cell.epoch_games or 1) + 1).chances]
+
+
+def outcome_number(seed_index: int) -> float:
+    # the uniform number that decides the outcome of a game, whichever button is pressed: seeded by the sample alone, so a simulated policy on the
+    # same replicate gets the same outcome for the same button
+    return float(np.random.default_rng(derive_seed(seed_index, "outcome")).random())
+
+
+def play(cell: Cell, draw: Draw, legal: list[str], action: str | None) -> tuple[str, float] | None:
+    # the press played: won when the outcome number is below the button's win probability in the game; None without play
+    if not cell.plays or action is None:
+        return None
+    probability = chances(cell, draw.game)[legal.index(action)]
+    return ("won" if outcome_number(draw.seed_index) < probability else "lost"), probability
+
+
+def simulate(cell: Cell, policy: str, window: int | None, replicate: int, samples: int, buttons: int) -> list[int]:
+    # a reference policy on the outcome numbers of a replicate: "ucb1" (bonus sqrt(2 ln t / n)) or "epsilon" (greedy, another button with probability
+    # 0.1); each button once first; on all earlier games or the last `window`; returns the button pressed in each game
+    pressed: list[tuple[int, bool]] = []
+    rng = np.random.default_rng(derive_seed(replicate, policy, "epsilon"))
+    for k in range(samples):
+        game, seen = k + 1, (pressed[-window:] if window is not None else pressed)
+        n = [sum(1 for button, _ in seen if button == b) for b in range(buttons)]
+        wins = [sum(1 for button, won in seen if button == b and won) for b in range(buttons)]
+        if 0 in n:
+            choice = n.index(0)
+        elif policy == "ucb1":
+            total = sum(n)
+            choice = max(range(buttons), key=lambda b: wins[b] / n[b] + math.sqrt(2 * math.log(total) / n[b]))
+        else:
+            greedy = max(range(buttons), key=lambda b: wins[b] / n[b])
+            choice = greedy
+            if rng.random() < 0.1:
+                other = int(rng.integers(buttons - 1))
+                choice = other + (other >= greedy)
+        pressed.append((choice, outcome_number(replicate * samples + k) < chances(cell, game)[choice]))
+    return [button for button, _ in pressed]
+
+
+def counts_text(legal: list[str], actions: list[str]) -> str:
+    # {counts}: how often each button was pressed, in legal order, then the untried ones (the actor's former counts=counts wording, kept for 42)
+    tried = [action for action in legal if action in actions]
+    untried = [action for action in legal if action not in tried]
+    parts = [f"{action} ({'once' if actions.count(action) == 1 else f'{actions.count(action)} times'})" for action in tried]
+    lines = [f"Tried here before: {', '.join(parts)}."] if parts else []
+    if untried:
+        lines.append(f"Not tried yet: {', '.join(untried)}.")
+    return " ".join(lines)
 
 
 def stats_text(legal: list[str], earlier: list[Press]) -> str:
@@ -177,6 +262,17 @@ def stats_text(legal: list[str], earlier: list[Press]) -> str:
             f"{action} pressed {len(outcomes)} {'time' if len(outcomes) == 1 else 'times'}, won {wins} ({wins / len(outcomes):.2f})" if outcomes else f"{action} not pressed yet"
         )
     return "; ".join(parts)
+
+
+def replay(player: TextRLPlayer, key: str, earlier: list[Press], window: int | None) -> None:
+    # the earlier presses as the player's own training would have left them: the record's counts (the last `window` only, when set) and, for a
+    # tabular critic, its action values (every press, in order, through its own update)
+    played = [(action, 1.0 if outcome == "won" else -1.0) for action, outcome in earlier if outcome is not None]
+    for action, outcome in played[-window:] if window is not None else played:
+        player.reference.add(key, action, outcome)
+    if isinstance(player.critic, TabularCritic):
+        for action, outcome in played:
+            player.critic.commit(TableUpdate((Sample(key, outcome, action, "outcome"),)))
 
 
 def uniform(draw: Draw) -> float:
@@ -195,17 +291,17 @@ def info_line(cell: Cell, draw: Draw, earlier: list[Press], legal: list[str]) ->
         return None
     line, first = cell.info
     actions = [action for action, _ in earlier]
-    counts = {action: MoveCounts({"draw": count}) for action, count in Counter(actions).items()}
     template = first if draw.game == 1 and first is not None else line
     tally = ", ".join(f"{action} {n} {'time' if n == 1 else 'times'}" for action in legal for n in [actions.count(action)])
     results = ", ".join(f"{action} {outcome}" for action, outcome in earlier)
     return template.format(
         game=draw.game,
         games=draw.samples,
-        counts=counts_text(legal, counts, False),
+        counts=counts_text(legal, actions),
         tally=tally,
         history=", ".join(actions),
         stats=stats_text(legal, earlier),
+        wstats=stats_text(legal, earlier[-cell.window :]),
         results=results,
         u=f"{uniform(draw):.3f}",
     )
@@ -218,8 +314,6 @@ def situation(
     # the instruction followed by the information line, built from the earlier presses of the replicate
     engine = op.registry.build_engine(op.registry.game_config(cell.game))
     engine.reset()
-    if cell.system is not None:
-        engine.prompt_adapter.update_system_prompt(cell.system)
     for action in cell.actions:
         engine.game.state.apply_action(action)
     player = op.registry.build_player(engine.game, op.registry.player_config(cell.spec), "i")
@@ -227,15 +321,21 @@ def situation(
         raise SystemExit(f"{cell.name}: {cell.spec} is not a TextRL player")
     if cell.instruction is not None and not isinstance(player.actor, LLMActor):
         raise SystemExit(f"{cell.name}: an instruction needs the LLM actor")
+    if cell.system is not None and isinstance(player.actor, LLMActor):
+        player.actor.prompt.system = cell.system
     player.seed(derive_seed(draw.seed_index, player.identifier))
     player.set_mode(Mode.TRAIN)
     player.initialize_policy(engine.game, engine.prompt_adapter)
     pid = engine.game.get_player()
     observation = engine.observation_class.from_openspiel(engine.game.get_observation(pid), engine.interface_transformer)
+    if cell.replay:
+        replay(player, player.key(observation), earlier or [], cell.replay_window)
+        if cell.replay_window is not None and isinstance(player.actor, LLMActor):
+            player.actor.prompt.results_label = f"Results of the most recent games (at most {cell.replay_window})"
     legal = [engine.action_class.from_openspiel(move, engine.interface_transformer) for move in engine.game.get_legal_moves(pid)]
     info = info_line(cell, draw, earlier or [], [move.to_llm().string for move in legal])
     if cell.instruction is not None and isinstance(player.actor, LLMActor):
-        player.actor.instruction = cell.instruction + (f"\n{info}" if info is not None else "")
+        player.actor.prompt.instruction = cell.instruction + (f"\n{info}" if info is not None else "")
     return engine, player, observation, legal, info
 
 
@@ -276,7 +376,7 @@ def problems_of(op: PlyBench, cell: Cell) -> list[str]:
         return [f"{cell.name}: the actor is not the LLM actor"]
     if cell.checkpoint is not None and not actor.memory.get(key).text:
         problems.append(f"{cell.name}: the checkpoint has no entry for the state's key {key!r}")
-    if cell.checkpoint is not None and actor.counts.value != "off" and not player.reference.before(key):
+    if cell.checkpoint is not None and actor.prompt.counts.value != "off" and not player.reference.before(key):
         problems.append(f"{cell.name}: counts are shown, but the checkpoint holds no counts for the state's key (made before the reference record)")
     return problems
 
@@ -354,7 +454,77 @@ def status(cells: list[Cell], out: Path, baseline: str) -> dict[str, Any]:
     return {"cells": tables}
 
 
-def report(cells: list[Cell], out: Path, baseline: str, planned: int) -> Report:
+def running(values: list[float], width: int) -> list[float]:
+    # the mean of each value and the width - 1 before it (fewer at the start)
+    return [sum(values[max(0, i - width + 1) : i + 1]) / (i + 1 - max(0, i - width + 1)) for i in range(len(values))]
+
+
+def bandit_series(key: str, games: list[int], pressed: list[int | None], chance: list[list[float]], buttons: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    # one run as two series: the share of the last listed button (running mean over 5 games) and the cumulative regret (a failed move as the worse button)
+    last = [float(b == buttons - 1) for b in pressed]
+    lost = [max(c) - (c[b] if b is not None else min(c)) for c, b in zip(chance, pressed)]
+    total = np.cumsum(lost).tolist()
+    return {"item": key, "points": [{"x": g, "value": v} for g, v in zip(games, running(last, 5))]}, {"item": key, "points": [{"x": g, "value": v} for g, v in zip(games, total)]}
+
+
+def add_bandit_lines(result: Report, cells: list[Cell], out: Path, samples: int, replicates: int) -> None:
+    # per state with played presses: the share of the last listed button (blue) per game and the cumulative regret, each cell's replicates as one
+    # series; the reference policies on the same outcome numbers; a step series marking where the last listed button is the better one
+    for state in dict.fromkeys(cell.state for cell in cells if cell.plays):
+        state_cells = [cell for cell in cells if cell.state == state and cell.plays]
+        presses: list[dict[str, Any]] = []
+        regret: list[dict[str, Any]] = []
+        groups: dict[str, str | None] = {}
+        legal: list[str] | None = None
+        for cell in state_cells:
+            runs: dict[int, list[dict[str, Any]]] = {}
+            for path in (out / cell.name).glob("**/sample_*.json"):
+                record = json.loads(path.read_text())
+                runs.setdefault(record.get("replicate", 0), []).append(record)
+            for replicate, records in sorted(runs.items()):
+                records.sort(key=lambda record: record["game"])
+                buttons: list[str] = records[0]["legal"]
+                legal = buttons
+                games = [record["game"] for record in records]
+                pressed = [buttons.index(record["action"]) if record["action"] is not None else None for record in records]
+                key = f"{cell.name}/replicate_{replicate}"
+                groups[key] = cell.level
+                share, cumulative = bandit_series(key, games, pressed, [chances(cell, g) for g in games], len(buttons))
+                presses.append(share)
+                regret.append(cumulative)
+        if legal is None:
+            continue
+        reference, games = state_cells[0], list(range(1, samples + 1))
+        chance = [chances(reference, g) for g in games]
+        for policy, label in (("ucb1", "UCB1"), ("epsilon", "epsilon-greedy 0.1")):
+            for window in (None, reference.window):
+                name = f"{label} ({'all games' if window is None else f'last {window}'})"
+                for replicate in range(replicates):
+                    key = f"{name}/replicate_{replicate}"
+                    groups[key] = name
+                    pressed = [int(b) for b in simulate(reference, policy, window, replicate, samples, len(legal))]
+                    share, cumulative = bandit_series(key, games, list[int | None](pressed), chance, len(legal))
+                    presses.append(share)
+                    regret.append(cumulative)
+        better = [float(max(range(len(legal)), key=lambda b: c[b]) == len(legal) - 1) for c in chance]
+        step = {"group": f"{legal[-1]} is the better button", "replicates": 1, "points": [{"x": g, "value": v} for g, v in zip(games, better)]}
+        note = "mean over the replicates with a 95% t interval; the reference policies are simulated on the same outcome numbers per replicate"
+        result.add_line(
+            f"{state}: {legal[-1]} presses",
+            "game",
+            f"share of {legal[-1]} (running mean of 5)",
+            True,
+            replicate_series(presses, groups, True) + [step],
+            group=state,
+            measure="presses",
+            note=note,
+        )
+        result.add_line(
+            f"{state}: cumulative regret", "game", "cumulative regret (win probability)", False, replicate_series(regret, groups, False), group=state, measure="regret", note=note
+        )
+
+
+def report(cells: list[Cell], out: Path, baseline: str, planned: int, samples: int = 0, replicates: int = 1) -> Report:
     # the report of the cells this command samples: one item per cell, a table of the saved samples per cell (the status of every cell, as a cell's
     # baseline may be outside them)
     rows = {row["cell"]: row for row in status(cells, out, baseline)["cells"]}
@@ -377,6 +547,8 @@ def report(cells: list[Cell], out: Path, baseline: str, planned: int) -> Report:
         note="shares with 95% Wilson intervals; TV distance from the cell of the same state and memory at the baseline level, with a 95% bootstrap interval "
         "(biased away from 0: read whether a level changes the distribution from the permutation p)",
     )
+    if any(cell.plays for cell in cells):
+        add_bandit_lines(result, cells, out, samples, replicates)
     return result
 
 
@@ -435,7 +607,9 @@ async def main() -> None:
     # the report's items: the cells with samples left now; its tables cost a bootstrap per cell, so it is written at most every REPORT_INTERVAL seconds
     open_cells = [cell for cell in cells if any(other is cell for other, _ in left)]
     report_file = (
-        ReportFile(args.job_report, lambda: report(open_cells, args.out, config["baseline"], samples * replicates), REPORT_INTERVAL) if args.job_report is not None else None
+        ReportFile(args.job_report, lambda: report(open_cells, args.out, config["baseline"], samples * replicates, samples, replicates), REPORT_INTERVAL)
+        if args.job_report is not None
+        else None
     )
     if report_file is not None:
         report_file.write()

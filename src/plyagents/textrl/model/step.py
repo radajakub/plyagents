@@ -61,3 +61,5 @@ class Situation:
     seeded: bool
     training: bool = False
     counts: KeyCounts = field(default_factory=dict)
+    # the critic's estimate of each move at the key, by its string: (value, the updates it is made of); empty for a critic without action values
+    values: dict[str, tuple[float, int]] = field(default_factory=dict)

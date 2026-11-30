@@ -56,6 +56,7 @@ class ScriptedLLM:
         self.answers = {**ANSWERS, **(answers or {})}
         self.prompts: list[str] = []
         self.seeds: list[int | None] = []
+        self.systems: list[str] = []
 
     def answer(self, prompt: str, schema: str | None) -> str:
         if schema is not None:
@@ -69,6 +70,7 @@ class ScriptedLLM:
         prompt = messages[-1].content
         self.prompts.append(prompt)
         self.seeds.append(seed)
+        self.systems.append(getattr(system, "content", system))
         text = self.answer(prompt, output_schema.__name__ if output_schema is not None else None)
         return LLMResponse(
             provider=model_config.provider, model_string="stub", tokens=LLMTokens(input_tokens=10, output_tokens=2), items=[OutputText([text])], output_text=text, seed=seed

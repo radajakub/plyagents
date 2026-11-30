@@ -51,19 +51,24 @@ class ReduceType(ExtendedEnum):
 
 
 class ExploreLevel(ExtendedEnum):
-    # the exploration instruction in the LLM actor's prompt in training: none, a generic one, or one that points to its notes and knowledge
+    # the exploration line in the LLM actor's prompt in training: none, or a generic reason to try a move it is unsure about; a new wording is a new value
     OFF = "off"
     GENERIC = "generic"
-    MEMORY = "memory"
 
 
 class CountsLevel(ExtendedEnum):
-    # what the LLM actor is shown of the reference counts at its key: nothing; the counts in training; the counts and a request to try rare
-    # actions in training; the counts and mean outcomes, in training and evaluation (the statistics as the context, H-stats)
+    # what the LLM actor is shown of the reference counts at its key: nothing, or the games of each move by result in the experience block
+    # ("<button:red> — 12 times, 9 wins, 3 losses (0.75 won)"), in training and evaluation
     OFF = "off"
-    COUNTS = "counts"
-    REQUEST = "request"
-    STATS = "stats"
+    RESULTS = "results"
+
+
+class FrameLevel(ExtendedEnum):
+    # the frame of the LLM actor's prompt (its system prompt): online (every game counts), train (only the play after learning counts) or eval (the
+    # best outcome in this game). The option sets the frame in training; evaluation always uses eval (so frame=eval learns without being told it learns)
+    ONLINE = "online"
+    TRAIN = "train"
+    EVAL = "eval"
 
 
 class JointLossType(ExtendedEnum):
