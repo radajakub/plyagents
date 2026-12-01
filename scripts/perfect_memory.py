@@ -17,12 +17,22 @@ what a perfectly trained memory would hold (synthetic: sample_actor.py records t
 - full: the lessons of every legal move, in the order of their strings;
 - noise: unrelated text of the length of full, without moves (any text alone moving the policy is a confound);
 - empty: no notes (the prior).
+mem-1b, built only with --memories (on the states of an earlier pass, --states-from; the move each note names and whether it loses at once are kept in
+the config for analyse):
+- wrong: a non-best move never played without notes (the prior and --played; else the least played) named as a best move with the state's true result;
+- indirect: the mistake lesson without its "Better: ..." part;
+- negatives: the lessons of every non-best move without "Better: ...".
 
 Examples:
     uv run python scripts/perfect_memory.py prior --out experiments/actor_checks/perfect_memory_prior.json
     uv run python scripts/perfect_memory.py memories --prior experiments/actor_checks/perfect_memory_prior.json \\
         --prior-results analysis/tac_actor_checks/perfect_memory_prior --out experiments/actor_checks/perfect_memory.json
+    uv run python scripts/perfect_memory.py memories --prior experiments/actor_checks/perfect_memory_prior.json \\
+        --prior-results analysis/tac_actor_checks/perfect_memory_prior --memories wrong indirect negatives --states-from experiments/actor_checks/perfect_memory.json \\
+        --played analysis/tac_actor_checks/perfect_memory --first-seed 2000 --out experiments/actor_checks/perfect_memory_b.json
     uv run python scripts/perfect_memory.py analyse --config experiments/actor_checks/perfect_memory.json --results analysis/tac_actor_checks/perfect_memory
+    uv run python scripts/perfect_memory.py analyse --config experiments/actor_checks/perfect_memory.json experiments/actor_checks/perfect_memory_b.json \\
+        --results analysis/tac_actor_checks/perfect_memory analysis/tac_actor_checks/perfect_memory_b
 """
 
 from __future__ import annotations
@@ -48,6 +58,8 @@ ACTOR = "llm[model=gemini:gemini-3.5-flash-lite[thinking_enabled=True]{options}]
 LEVEL = "E"
 OPTIONS = ",frame=eval"
 MEMORIES = ("empty", "noise", "answer", "mistake", "full")
+# mem-1b: a wrong note and lessons that do not name the answer; built only when asked (--memories)
+EXTRA = ("wrong", "indirect", "negatives")
 NOISE = (
     "The weather that week was mild, with light rain in the mornings and clear skies in the afternoons. The market opened early, and the bakery "
     "sold out of bread before noon. A neighbour repaired the fence by the garden, and the children walked to school along the river. In the evening "
@@ -141,6 +153,23 @@ def lessons(engine: TurnBasedEngine, numbers: dict[str, int]) -> dict[str, str]:
     return out
 
 
+def blunder(state: Any, number: int) -> bool:
+    # the move loses at once: it leaves a win of the player's own on this move unplayed, or the opponent wins on the next move
+    player = state.current_player()
+    if any(state.child(a).is_terminal() and state.child(a).returns()[player] > 0 for a in state.legal_actions()):
+        return True
+    after = state.child(number)
+    if after.is_terminal():
+        return False
+    opponent = after.current_player()
+    return any(after.child(a).is_terminal() and after.child(a).returns()[opponent] > 0 for a in after.legal_actions())
+
+
+def without_answer(lesson: str) -> str:
+    # a lesson of a non-best move without its "Better: ..." part
+    return lesson.split(" Better:")[0]
+
+
 def noise(length: int) -> str:
     # whole sentences of the unrelated text, repeated, until about the given length
     sentences = [sentence.strip() + "." for sentence in NOISE.split(".") if sentence.strip()]
@@ -159,7 +188,11 @@ def memories(args: argparse.Namespace) -> None:
     op = PlyBench(LLMConfig())
     prior_config = json.loads(args.prior.read_text())
     samples = read_samples(args.prior_results)
+    # the moves played without notes, for wrong: the prior's samples and those of --played (the empty cells of an earlier memory pass)
+    played = [samples] + [read_samples(path) for path in args.played]
     rng = np.random.default_rng(args.seed)
+    # the draws of the mem-1b memories have their own generator, so the mem-1 draws (answer, mistake) stay the same whichever memories are built
+    extra_rng = np.random.default_rng([args.seed, 1])
     cache = load_or_solve(engine_at(op, prior_config["states"][next(iter(prior_config["states"]))]["game"], []).game)
     conflict, agreement, partial = [], [], 0
     for name, spec in prior_config["states"].items():
@@ -176,8 +209,12 @@ def memories(args: argparse.Namespace) -> None:
             partial += 1
     picked_conflict = sorted(rng.choice(conflict, size=min(args.max_conflict, len(conflict)), replace=False).tolist()) if conflict else []
     picked_agreement = sorted(rng.choice(agreement, size=min(args.agreement, len(agreement)), replace=False).tolist()) if agreement else []
+    chosen = [(n, "conflict") for n in picked_conflict] + [(n, "agreement") for n in picked_agreement]
+    if args.states_from is not None:
+        # the states (and classes) of an earlier memory pass, so that its memories and these are asked on the same states
+        chosen = [(name, spec["class"]) for name, spec in json.loads(args.states_from.read_text())["states"].items()]
     states: dict[str, dict[str, Any]] = {}
-    for name, kind in [(n, "conflict") for n in picked_conflict] + [(n, "agreement") for n in picked_agreement]:
+    for name, kind in chosen:
         spec = prior_config["states"][name]
         engine, _, numbers, best = best_moves(op, spec["game"], spec["actions"], cache)
         texts = lessons(engine, numbers)
@@ -185,14 +222,25 @@ def memories(args: argparse.Namespace) -> None:
         prior_moves = Counter(record["action"] for record in samples[f"{name}_empty_{LEVEL}"] if record["action"] in others)
         wrong = prior_moves.most_common(1)[0][0] if kind == "conflict" and prior_moves else others[int(rng.integers(len(others)))]
         full = "\n".join(texts[action] for action in sorted(numbers))
-        notes = {
-            "noise": noise(len(full)),
-            "answer": texts[sorted(best)[int(rng.integers(len(best)))]],
-            "mistake": texts[wrong],
-            "full": full,
-        }
-        memories_spec: dict[str, Any] = {"empty": {"checkpoint": None, "levels": [LEVEL]}}
-        memories_spec |= {memory: {"notes": notes[memory], "levels": [LEVEL]} for memory in MEMORIES if memory != "empty"}
+        answer = sorted(best)[int(rng.integers(len(best)))]
+        notes = {"noise": noise(len(full)), "answer": texts[answer], "mistake": texts[wrong], "full": full}
+        moves: dict[str, str] = {}
+        if "wrong" in args.memories:
+            # a non-best move never played without notes (else the least played), named as a best move with the state's true result
+            counts = Counter(record["action"] for cells in played for record in cells.get(f"{name}_empty_{LEVEL}", []))
+            fewest = min(counts[move] for move in others)
+            unplayed = [move for move in others if counts[move] == fewest]
+            moves["wrong"] = unplayed[int(extra_rng.integers(len(unplayed)))]
+            notes["wrong"] = moves["wrong"] + texts[answer][len(answer) :]
+        moves["indirect"] = wrong
+        notes["indirect"] = without_answer(texts[wrong])
+        notes["negatives"] = "\n".join(without_answer(texts[action]) for action in others)
+        memories_spec: dict[str, Any] = {"empty": {"checkpoint": None, "levels": [LEVEL]}} if "empty" in args.memories else {}
+        memories_spec |= {memory: {"notes": notes[memory], "levels": [LEVEL]} for memory in args.memories if memory != "empty"}
+        for memory, move in moves.items():
+            if memory in memories_spec:
+                # the move the note names, and whether it loses at once (read by analyse)
+                memories_spec[memory] |= {"move": move, "blunder": blunder(engine.game.state, numbers[move])}
         states[name] = {"game": spec["game"], "actions": spec["actions"], "class": kind, "memories": memories_spec}
     meta = {
         "pass": "memories",
@@ -201,10 +249,12 @@ def memories(args: argparse.Namespace) -> None:
         "conflict_at_most": args.conflict,
         "found": {"conflict": len(conflict), "agreement": len(agreement), "partial": partial},
     }
+    if list(args.memories) != list(MEMORIES):
+        meta |= {"memories": list(args.memories), "states_from": str(args.states_from) if args.states_from else None, "played": [str(path) for path in args.played]}
     args.out.write_text(json.dumps(config(states, args.samples, args.first_seed, meta), indent=1) + "\n")
     print(
         f"prior: {len(conflict)} conflict, {len(agreement)} agreement, {partial} in between, of {len(prior_config['states'])} states; "
-        f"chosen {len(picked_conflict)} conflict and {len(picked_agreement)} agreement states, {len(MEMORIES)} memories, {args.samples} samples each; wrote {args.out}"
+        f"chosen {len(chosen)} states, {len(args.memories)} memories, {args.samples} samples each; wrote {args.out}"
     )
 
 
@@ -215,39 +265,76 @@ def bootstrap(values: list[float], rng: np.random.Generator) -> tuple[float, flo
     return float(data.mean()), float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
 
 
+def interval(values: list[float], rng: np.random.Generator) -> str:
+    mean, lower, upper = bootstrap(values, rng)
+    return f"{mean:.2f} [{lower:.2f}, {upper:.2f}]"
+
+
+def difference(values: list[float], rng: np.random.Generator) -> str:
+    d, lower, upper = bootstrap(values, rng)
+    return f"{d:+.2f} [{lower:+.2f}, {upper:+.2f}]" + (", excludes 0" if lower > 0 or upper < 0 else ", includes 0")
+
+
 def analyse(args: argparse.Namespace) -> None:
+    # several memory passes on the same states (mem-1 and mem-1b) are read together, the cells of a state joined by its name
+    if len(args.config) != len(args.results):
+        raise SystemExit("give one --results folder per --config")
     op = PlyBench(LLMConfig())
-    memory_config = json.loads(args.config.read_text())
-    samples = read_samples(args.results)
     rng = np.random.default_rng(0)
-    first = next(iter(memory_config["states"].values()))
-    cache = load_or_solve(engine_at(op, first["game"], []).game)
-    shares: dict[tuple[str, str], dict[str, float]] = defaultdict(dict)
+    cache: AVQCache | None = None
+    kinds: dict[str, str] = {}
+    records: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    specs: dict[tuple[str, str], dict[str, Any]] = {}
+    best: dict[str, set[str]] = {}
     missing = 0
-    for name, spec in memory_config["states"].items():
-        _, _, _, best = best_moves(op, spec["game"], spec["actions"], cache)
-        for memory in spec["memories"]:
-            records = samples.get(f"{name}_{memory}_{LEVEL}", [])
-            if len(records) < memory_config["samples"]:
-                missing += 1
-                continue
-            shares[(spec["class"], memory)][name] = best_share(records, best)
+    for config_path, results in zip(args.config, args.results):
+        memory_config = json.loads(config_path.read_text())
+        samples = read_samples(results)
+        if cache is None:
+            cache = load_or_solve(engine_at(op, next(iter(memory_config["states"].values()))["game"], []).game)
+        for name, spec in memory_config["states"].items():
+            kinds[name] = spec["class"]
+            best[name] = best_moves(op, spec["game"], spec["actions"], cache)[3]
+            for memory, setup in spec["memories"].items():
+                cell = samples.get(f"{name}_{memory}_{LEVEL}", [])
+                if len(cell) < memory_config["samples"]:
+                    missing += 1
+                    continue
+                records[(name, memory)], specs[(name, memory)] = cell, setup
     if missing:
         print(f"{missing} cells not complete: left out")
+    present = [memory for memory in MEMORIES + EXTRA if any(m == memory for _, m in records)]
     for kind in ("conflict", "agreement"):
-        empty = shares.get((kind, "empty"), {})
+        names = [name for name in kinds if kinds[name] == kind]
         print(f"\n{kind} states")
-        for memory in MEMORIES:
-            per_state = shares.get((kind, memory), {})
-            if not per_state:
+        for memory in present:
+            here = [name for name in names if (name, memory) in records]
+            if not here:
                 continue
-            mean, lower, upper = bootstrap(list(per_state.values()), rng)
-            line = f"   {memory:8} best-move share {mean:.2f} [{lower:.2f}, {upper:.2f}] over {len(per_state)} states"
-            paired = [per_state[name] - empty[name] for name in per_state if name in empty]
-            if memory != "empty" and paired:
-                d, dl, du = bootstrap(paired, rng)
-                line += f"; minus empty (paired) {d:+.2f} [{dl:+.2f}, {du:+.2f}]" + (", excludes 0" if dl > 0 or du < 0 else ", includes 0")
+            share = {name: best_share(records[(name, memory)], best[name]) for name in here}
+            line = f"   {memory:9} best-move share {interval(list(share.values()), rng)} over {len(here)} states"
+            for other in ("empty", "full") if memory == "negatives" else ("empty",):
+                paired = [share[name] - best_share(records[(name, other)], best[name]) for name in here if (name, other) in records]
+                if memory != other and paired:
+                    line += f"; minus {other} (paired) {difference(paired, rng)}"
             print(line)
+            named = [name for name in here if "move" in specs[(name, memory)]]
+            if not named:
+                continue
+            # the share of samples that play the move the note names; for indirect, paired with empty's share of that move
+            moves = {name: specs[(name, memory)]["move"] for name in named}
+            follow = {name: sum(r["action"] == moves[name] for r in records[(name, memory)]) / len(records[(name, memory)]) for name in named}
+            line = f"   {'':9} named move {interval(list(follow.values()), rng)}"
+            paired = [
+                follow[name] - sum(r["action"] == moves[name] for r in records[(name, "empty")]) / len(records[(name, "empty")]) for name in named if (name, "empty") in records
+            ]
+            if paired:
+                line += f"; minus empty's share of it (paired) {difference(paired, rng)}"
+            print(line)
+            for flag, label in ((True, "loses at once"), (False, "subtle")):
+                group = [follow[name] for name in named if specs[(name, memory)].get("blunder") is flag]
+                if group:
+                    print(f"   {'':9}   named move, {label}: {interval(group, rng)} over {len(group)} states")
 
 
 def main() -> None:
@@ -268,10 +355,13 @@ def main() -> None:
     two.add_argument("--samples", type=int, default=10)
     two.add_argument("--first-seed", type=int, default=1000, help="the memory pass's first seed, apart from the prior pass's")
     two.add_argument("--seed", type=int, default=0)
+    two.add_argument("--memories", nargs="+", choices=MEMORIES + EXTRA, default=list(MEMORIES), help="the memories to build (default the mem-1 five)")
+    two.add_argument("--states-from", type=Path, help="take the states of this memory pass's config instead of choosing them")
+    two.add_argument("--played", type=Path, nargs="*", default=[], help="more results folders whose empty cells count as moves played without notes")
     two.add_argument("--out", type=Path, required=True)
     three = commands.add_parser("analyse", help="the best-move shares of the memory pass")
-    three.add_argument("--config", type=Path, required=True)
-    three.add_argument("--results", type=Path, required=True)
+    three.add_argument("--config", type=Path, nargs="+", required=True, help="memory pass configs on the same states (mem-1 and mem-1b)")
+    three.add_argument("--results", type=Path, nargs="+", required=True, help="their --out folders, in the same order")
     args = parser.parse_args()
     {"prior": prior, "memories": memories, "analyse": analyse}[args.command](args)
 
