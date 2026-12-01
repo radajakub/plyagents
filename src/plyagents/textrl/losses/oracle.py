@@ -57,7 +57,7 @@ class OracleJudge:
         if action_value == value:
             return StepFeedback("good", reason, f"{step.action} is a best move here: with best play it {self._result(value)}.", note)
         grade: Grade = "mistake" if action_value < 0 else "dubious"
-        lesson = f"{step.action} was a {grade} here: with best play it {self._result(action_value)}. Better: {', '.join(best)}."
+        lesson = f"{step.action} was {'a mistake' if grade == 'mistake' else 'a dubious move'} here: with best play it {self._result(action_value)}. Better: {', '.join(best)}."
         return StepFeedback(grade, reason, lesson, note)
 
 
