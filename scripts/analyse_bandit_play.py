@@ -40,7 +40,7 @@ from typing import Any
 
 from plybench.analysis.statistics.distribution import Distribution
 from plybench.analysis.statistics.intervals import t_ci
-from sample_actor import Cell, chances, outcome_number, read_cells, simulate
+from sample_actor import Cell, chances, outcome_number, read_cells, read_runs, simulate
 
 LAST = 25
 LOCK = 50
@@ -48,18 +48,6 @@ WITHIN = 30
 # adaptation: at least HITS presses of the new best button in a window of WINDOW games; the best-button share at the end of a phase over its last END
 WINDOW, HITS, END = 5, 4, 10
 REFERENCES = (("UCB1", "ucb1", None), ("UCB1 last 20", "ucb1", 20), ("eps-greedy", "epsilon", None), ("eps-greedy last 20", "epsilon", 20))
-
-
-def read_runs(results: Path) -> dict[str, dict[int, list[dict[str, Any]]]]:
-    # cell -> replicate -> its samples in game order
-    runs: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
-    for path in results.glob("*/**/sample_*.json"):
-        record = json.loads(path.read_text())
-        runs[record["cell"]][record.get("replicate", 0)].append(record)
-    for replicates in runs.values():
-        for samples in replicates.values():
-            samples.sort(key=lambda record: record["game"])
-    return runs
 
 
 def chances_per_game(cell: Cell, games: int) -> dict[int, list[float]]:
@@ -96,8 +84,10 @@ def run_measures(samples: list[dict[str, Any]], legal: list[str], chances: dict[
                     phases["before switch" if game < switch else "30 after switch" if game < switch + WITHIN else "later"].append(explored)
                 if game > last_game - LAST:
                     phases["last 25"].append(explored)
-                if record.get("u") is not None:
-                    by_u["u<0.1" if record["u"] < 0.1 else "0.1<=u<0.2" if record["u"] < 0.2 else "u>=0.2"].append(explored)
+                # the script's {u}, or the actor's own number (its number option)
+                u = record.get("u") if record.get("u") is not None else record.get("step", {}).get("number")
+                if u is not None:
+                    by_u["u<0.1" if u < 0.1 else "0.1<=u<0.2" if u < 0.2 else "u>=0.2"].append(explored)
         if action is not None and record.get("outcome") is not None:
             wins[action].append(int(record["outcome"] == "won"))
     last = actions[-LAST:]

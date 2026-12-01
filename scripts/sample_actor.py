@@ -51,7 +51,7 @@ import asyncio
 import json
 import math
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -191,6 +191,18 @@ class Draw:
 def sample_path(out: Path, cell: Cell, draw: Draw) -> Path:
     folder = out / cell.name / (f"replicate_{draw.replicate}" if draw.replicates > 1 else "")
     return folder / f"sample_{draw.sample}.json"
+
+
+def read_runs(results: Path) -> dict[str, dict[int, list[dict[str, Any]]]]:
+    # the samples saved under results, read back: cell -> replicate -> its samples in game order
+    runs: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for path in results.glob("*/**/sample_*.json"):
+        record = json.loads(path.read_text())
+        runs[record["cell"]][record.get("replicate", 0)].append(record)
+    for replicates in runs.values():
+        for samples in replicates.values():
+            samples.sort(key=lambda record: record["game"])
+    return runs
 
 
 # an earlier press of the replicate: the action and its outcome (won or lost; None where the press was not played)
