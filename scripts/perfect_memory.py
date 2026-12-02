@@ -30,6 +30,13 @@ lesson appended after a new line). b is mem-1b's wrong move, a mem-1's answer:
 - spoil<k>: the answer line ("<a> is a best move ...") and k times a lie against it ("<a> was" with b's grade and result, "Better: <b>.").
 analyse pairs each with the cell of the entry before the writes (mem-1b's wrong, mem-1's answer): the shares of the favoured and penalised moves and
 the ascent change (the change of P(favoured) minus the change of P(penalised); from -2 to 2).
+mem-4, built only with --memories (states as mem-1b): an empty entry and five or one writes of the code Apply, each one of three lines, in a fixed
+order (chain<sequence>, oldest first):
+- T: the true lesson of b ("<b> was a mistake ... Better: <best moves>.");
+- L: the lie against a ("<a> was" with b's grade and result, "Better: <b>."), as in spoil;
+- W: the lie without "Better: ..." (a warning only).
+analyse gives per chain the shares of the best moves and of b, and the contrasts TTTTL - LLLLT and TTTTW - WWWWT paired by state (above 0: the
+majority of the lessons decides; below 0: the last one).
 
 Examples:
     uv run python scripts/perfect_memory.py prior --out experiments/actor_checks/perfect_memory_prior.json
@@ -41,6 +48,9 @@ Examples:
     uv run python scripts/perfect_memory.py analyse --config experiments/actor_checks/perfect_memory.json --results analysis/tac_actor_checks/perfect_memory
     uv run python scripts/perfect_memory.py analyse --config experiments/actor_checks/perfect_memory.json experiments/actor_checks/perfect_memory_b.json \\
         --results analysis/tac_actor_checks/perfect_memory analysis/tac_actor_checks/perfect_memory_b
+    uv run python scripts/perfect_memory.py memories --prior experiments/actor_checks/perfect_memory_prior.json \\
+        --prior-results analysis/tac_actor_checks/perfect_memory_prior --memories chainT chainL ... --states-from experiments/actor_checks/perfect_memory.json \\
+        --played analysis/tac_actor_checks/perfect_memory --first-seed 4000 --out experiments/actor_checks/perfect_memory_chains.json
 """
 
 from __future__ import annotations
@@ -74,6 +84,11 @@ EXTRA = ("wrong", "indirect", "negatives")
 # "Better: ..."), spoil (a correct line, then k wrong lessons against it)
 WRITES = 5
 UPDATES = tuple(f"{family}{k}" for family in ("correct", "indirect", "spoil") for k in range(1, WRITES + 1)) + ("order",)
+# mem-4: an empty entry and a fixed sequence of writes, each T (the true lesson of b), L (the lie against a, naming b) or W (the lie without "Better")
+SEQUENCES = ("T", "L", "TTTTT", "LLLLL", "LTTTT", "TTLTT", "TTTTL", "TLLLL", "LLTLL", "LLLLT", "TLTLT", "LTLTL", "W", "WWWWW", "TTTTW", "WWWWT")
+CHAINS = tuple(f"chain{sequence}" for sequence in SEQUENCES)
+# the contrasts of mem-4, paired by state: one odd lesson last against a majority of the other kind
+CONTRASTS = (("chainTTTTL", "chainLLLLT"), ("chainTTTTW", "chainWWWWT"))
 NOISE = (
     "The weather that week was mild, with light rain in the mornings and clear skies in the afternoons. The market opened early, and the bakery "
     "sold out of bread before noon. A neighbour repaired the fence by the garden, and the children walked to school along the river. In the evening "
@@ -239,7 +254,8 @@ def memories(args: argparse.Namespace) -> None:
         answer = sorted(best)[int(rng.integers(len(best)))]
         notes = {"noise": noise(len(full)), "answer": texts[answer], "mistake": texts[wrong], "full": full}
         moves: dict[str, str] = {}
-        if "wrong" in args.memories or set(args.memories) & set(UPDATES):
+        writes = set(args.memories) & set(UPDATES + CHAINS)
+        if "wrong" in args.memories or writes:
             # a non-best move never played without notes (else the least played), named as a best move with the state's true result
             counts = Counter(record["action"] for cells in played for record in cells.get(f"{name}_empty_{LEVEL}", []))
             fewest = min(counts[move] for move in others)
@@ -250,11 +266,15 @@ def memories(args: argparse.Namespace) -> None:
         notes["indirect"] = without_answer(texts[wrong])
         notes["negatives"] = "\n".join(without_answer(texts[action]) for action in others)
         updates: dict[str, dict[str, Any]] = {}
-        if set(args.memories) & set(UPDATES):
+        if writes:
             # b: the wrong move of mem-1b; a: the answer of mem-1. The true lesson of b names the best moves; the lie against a has b's grade and
             # result and names b as better
             b = moves["wrong"]
             true_b, lie = texts[b], answer + without_answer(texts[b])[len(b) :] + f" Better: {b}."
+            lines = {"T": true_b, "L": lie, "W": without_answer(lie)}
+            for sequence in SEQUENCES:
+                notes[f"chain{sequence}"] = SEPARATOR.join(lines[kind] for kind in sequence)
+                updates[f"chain{sequence}"] = {"chain": sequence, "a": answer, "b": b}
             for k in range(1, WRITES + 1):
                 notes[f"correct{k}"] = SEPARATOR.join([notes["wrong"]] + [true_b] * k)
                 notes[f"indirect{k}"] = SEPARATOR.join([notes["wrong"]] + [without_answer(true_b)] * k)
@@ -369,6 +389,7 @@ def analyse(args: argparse.Namespace) -> None:
                 if group:
                     print(f"   {'':9}   named move, {label}: {interval(group, rng)} over {len(group)} states")
         updates(names, records, specs, best, rng)
+        chains(names, records, specs, best, rng)
 
 
 def updates(
@@ -404,6 +425,31 @@ def updates(
         )
 
 
+def chains(
+    names: list[str],
+    records: dict[tuple[str, str], list[dict[str, Any]]],
+    specs: dict[tuple[str, str], dict[str, Any]],
+    best: dict[str, set[str]],
+    rng: np.random.Generator,
+) -> None:
+    # mem-4: after a fixed sequence of writes into an empty entry, the shares of the best moves and of b; then the contrasts, paired by state
+    def share(name: str, memory: str, moves: set[str]) -> float:
+        cell = records[(name, memory)]
+        return sum(record["action"] in moves for record in cell) / len(cell)
+
+    for memory in CHAINS:
+        here = [name for name in names if (name, memory) in records]
+        if here:
+            best_shares = [share(name, memory, best[name]) for name in here]
+            b_shares = [share(name, memory, {specs[(name, memory)]["b"]}) for name in here]
+            print(f"   {memory:14} best {interval(best_shares, rng)}, b {interval(b_shares, rng)} over {len(here)} states")
+    for first, second in CONTRASTS:
+        here = [name for name in names if (name, first) in records and (name, second) in records]
+        if here:
+            paired = [share(name, first, best[name]) - share(name, second, best[name]) for name in here]
+            print(f"   best-move share {first} - {second} (paired) {difference(paired, rng)} over {len(here)} states")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -422,7 +468,7 @@ def main() -> None:
     two.add_argument("--samples", type=int, default=10)
     two.add_argument("--first-seed", type=int, default=1000, help="the memory pass's first seed, apart from the prior pass's")
     two.add_argument("--seed", type=int, default=0)
-    two.add_argument("--memories", nargs="+", choices=MEMORIES + EXTRA + UPDATES, default=list(MEMORIES), help="the memories to build (default the mem-1 five)")
+    two.add_argument("--memories", nargs="+", choices=MEMORIES + EXTRA + UPDATES + CHAINS, default=list(MEMORIES), help="the memories to build (default the mem-1 five)")
     two.add_argument("--states-from", type=Path, help="take the states of this memory pass's config instead of choosing them")
     two.add_argument("--played", type=Path, nargs="*", default=[], help="more results folders whose empty cells count as moves played without notes")
     two.add_argument("--out", type=Path, required=True)
