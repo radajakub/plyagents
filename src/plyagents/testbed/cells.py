@@ -32,6 +32,24 @@ class Loop:
 
 
 @dataclass(frozen=True)
+class Writes:
+    # an entry built from lessons by an Apply of TextRL (the memory's "writes"): the lessons in the order they are written into an empty entry, the
+    # Apply as in a config (truncate, compress[model=...], rewrite[model=...]), the budget B in characters (None: appended only) and the scheduler
+    # that gives each write its step
+    lessons: tuple[str, ...]
+    apply: str
+    budget: int | None
+    scheduler: str
+
+    @classmethod
+    def from_config(cls, setup: dict[str, Any]) -> Writes:
+        return cls(tuple(setup["lessons"]), setup["apply"], setup.get("budget"), setup.get("scheduler", "constant[beta=0.25]"))
+
+    def settings(self) -> dict[str, Any]:
+        return {"lessons": list(self.lessons), "apply": self.apply, "budget": self.budget, "scheduler": self.scheduler}
+
+
+@dataclass(frozen=True)
 class Cell:
     state: str
     memory: str
@@ -57,6 +75,8 @@ class Cell:
     notes: str | None = None
     # the closed loop (the memory's "loop"): the probability of a lie, the lesson each move earns and its lies; None: no loop
     loop: Loop | None = None
+    # an entry built by an Apply from lessons (the memory's "writes"), once per cell before its samples; None: no writes
+    writes: Writes | None = None
 
     @property
     def plays(self) -> bool:
@@ -115,6 +135,7 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
                         value.get("window") if isinstance(value, dict) else None,
                         setup.get("notes"),
                         Loop.from_config(setup["loop"]) if "loop" in setup else None,
+                        Writes.from_config(setup["writes"]) if "writes" in setup else None,
                     )
                 )
     return cells

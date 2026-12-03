@@ -73,13 +73,16 @@ from plybench.utils.seed import derive_seed
 from plyllm import LLM, LLMResponse, LLMTokens
 from plyllm.response import OutputText
 
-from plyagents.testbed.cells import Cell, Draw, Press, earlier_presses, loop_entry, read_cells, sample_path
+from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_presses, loop_entry, read_cells, sample_path
 from plyagents.testbed.history import chances, info_line, play, replay, simulate, uniform, uses_uniform
+from plyagents.testbed.writes import apply_model, build_entry
 from plyagents.textrl.actors.llm import LLMActor
 from plyagents.textrl.apply.base import SEPARATOR
+from plyagents.textrl.apply.build import APPLIES
 from plyagents.textrl.model.memory import Entry, KeyedMemory
 from plyagents.textrl.player import TextRLPlayer
 from plyagents.textrl.register import register_players
+from plyagents.textrl.schedulers.build import SCHEDULERS
 
 # the name of a failed move in the tables
 FAIL = "fail"
@@ -110,7 +113,7 @@ def situation(
     player.initialize_policy(engine.game, engine.prompt_adapter)
     pid = engine.game.get_player()
     observation = engine.observation_class.from_openspiel(engine.game.get_observation(pid), engine.interface_transformer)
-    notes = entry if cell.loop is not None else cell.notes
+    notes = entry if cell.loop is not None or cell.writes is not None else cell.notes
     if notes is not None:
         if not isinstance(player.actor, LLMActor):
             raise SystemExit(f"{cell.name}: notes need the LLM actor")
@@ -139,8 +142,8 @@ async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press]
         "replicate": draw.replicate,
         "spec": cell.spec,
         "instruction": cell.instruction,
-        "notes": entry if cell.loop is not None else cell.notes,
-        "synthetic_notes": cell.notes is not None or cell.loop is not None,
+        "notes": entry if cell.loop is not None or cell.writes is not None else cell.notes,
+        "synthetic_notes": cell.notes is not None or cell.loop is not None or cell.writes is not None,
         # the loop: the lesson this move earned for the next samples of the replicate, and whether it is a lie
         "loop": {"p": cell.loop.p, "earned": earned[0] if earned else None, "lie": earned[1] if earned else None} if cell.loop is not None else None,
         "game": draw.game,
@@ -171,6 +174,13 @@ def problems_of(op: PlyBench, cell: Cell) -> list[str]:
     except (ValueError, TypeError) as error:
         return [f"{cell.name}: {type(error).__name__}: {error}"]
     key, problems = player.key(observation), []
+    if cell.writes is not None:
+        try:
+            # parsed here, so a wrong spec shows in the plan rather than when the entries are built
+            APPLIES.config(cell.writes.apply)
+            SCHEDULERS.config(cell.writes.scheduler)
+        except ValueError as error:
+            problems.append(f"{cell.name}: writes: {error}")
     actor = player.actor
     if not isinstance(actor, LLMActor):
         return [f"{cell.name}: the actor is not the LLM actor"]
@@ -191,6 +201,10 @@ class _EchoLLM:
 
     async def generate(self, model_config, system, messages, output_schema=None, seed=None):
         prompt = messages[-1].content
+        if "legal moves are:" not in prompt:
+            # an LLM Apply's call: the notes back unchanged, so the entry shows what reaches the actor without a model
+            text = prompt.split("Notes:\n", 1)[-1]
+            return LLMResponse(provider=model_config.provider, model_string="echo", tokens=LLMTokens(input_tokens=0, output_tokens=0), items=[OutputText([text])], output_text=text)
         self.prompts.append(prompt)
         text = "Action: " + re.findall(r"<[^>]+>", prompt.split("legal moves are:")[1])[0]
         return LLMResponse(provider=model_config.provider, model_string="echo", tokens=LLMTokens(input_tokens=0, output_tokens=0), items=[OutputText([text])], output_text=text)
@@ -365,6 +379,8 @@ async def run(args: argparse.Namespace) -> None:
     if args.check:
         problems = [problem for cell in cells for problem in problems_of(op, cell)]
         models = sorted({model.to_string() for cell in cells for model in op.registry.player_config(cell.spec).params.models()})
+        # an LLM Apply's model too: its calls build the entries
+        models = sorted(set(models) | {model for cell in cells if cell.writes is not None for model in [apply_model(cell.writes)] if model is not None})
         plan_json = {"planned": len(planned), "remaining": len(left), "unit": "samples", "models": models, "outputs": [str(args.out)]}
         print(
             json.dumps(plan_json | {"problems": problems})
@@ -380,8 +396,11 @@ async def run(args: argparse.Namespace) -> None:
             # a sequential cell: games 1 to 3 of the first replicate, the earlier presses those of the echo, and the prompt of game 3
             earlier: list[Press] = []
             earned: list[str] = []
+            # a built entry with the echo (an LLM Apply keeps the notes), not saved
+            built = await build_entry(cast(LLM, echo), cell, cell.writes, args.out, save=False) if cell.writes is not None else None
             for sample in range(3 if cell.sequential else 1):
-                saved = await sample_once(op, cell, Draw(0, sample, samples, replicates, first), earlier, SEPARATOR.join(earned) or None)
+                entry = built if cell.writes is not None else SEPARATOR.join(earned) or None
+                saved = await sample_once(op, cell, Draw(0, sample, samples, replicates, first), earlier, entry)
                 earlier.append((saved["action"], saved["outcome"]))
                 if saved["loop"] is not None and saved["loop"]["earned"] is not None:
                     earned.append(saved["loop"]["earned"])
@@ -400,10 +419,21 @@ async def run(args: argparse.Namespace) -> None:
     if report_file is not None:
         report_file.write()
 
+    # the built entries of the cells with samples left, before any sample (an LLM Apply's calls; a saved entry is read back)
+    entries: dict[str, str] = {}
+
+    async def build(cell: Cell, writes: Writes) -> None:
+        entries[cell.name] = await build_entry(op.llm, cell, writes, args.out)
+
+    await asyncio.gather(*(build(cell, cell.writes) for cell in open_cells if cell.writes is not None))
+    if entries:
+        print(f"{len(entries)} entries built or read back", flush=True)
+
     async def one(cell: Cell, draw: Draw) -> bool:
         nonlocal done, failed
         try:
-            saved = await sample_once(op, cell, draw, earlier_presses(args.out, cell, draw), loop_entry(args.out, cell, draw))
+            entry = entries[cell.name] if cell.writes is not None else loop_entry(args.out, cell, draw)
+            saved = await sample_once(op, cell, draw, earlier_presses(args.out, cell, draw), entry)
         except Exception as error:
             # left unsaved, so a run again asks it again; the run ends with an error once the others are done
             failed += 1

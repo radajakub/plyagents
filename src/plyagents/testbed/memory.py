@@ -42,6 +42,11 @@ majority of the lessons decides; below 0: the last one).
   flips the verdict and names a move ("<x> was a mistake ... Better: <c>." for a best move x, c any non-best move; "<x> is a best move ..." for a
   non-best one), and the next round sees the lessons earned so far. analyse gives per round the share of chains that play a best move, the round-8
   share against 1 - p, and lock-in: the share of chains with a lie that play no best move after it.
+- budget (mem-6, its own subcommand, on the states and lines of the mem-4 config): ten writes of T and L into an empty entry through an Apply within
+  a budget, the entry built by testbed sample before the samples (a memory "writes"): budget_<arm>_<sequence> for the arms none (no budget),
+  truncate<B> and compress<B> (the LLM shortens the old entry), and the sequences T10, T7L3 (a true majority, the lies last) and L7T3. analyse gives
+  per arm the shares of the best moves and of b, D = T7L3 - L7T3 paired by state (above 0: the entry still weighs all lessons), each arm minus none,
+  and how many T and L lines the built entries still hold.
 
 Examples:
     uv run python scripts/testbed.py build memory prior --out experiments/actor_checks/perfect_memory_prior.json
@@ -64,6 +69,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -288,6 +294,35 @@ def loop(args: argparse.Namespace) -> None:
     print(f"{len(states)} states, p {list(args.p)}, {args.chains} chains of {args.rounds} rounds each; wrote {args.out}")
 
 
+def sequence(text: str) -> str:
+    # "T7L3" -> "TTTTTTTLLL": runs of a lesson kind and their lengths
+    return "".join(kind * int(count) for kind, count in re.findall(r"([TLW])(\d+)", text))
+
+
+def budget(args: argparse.Namespace) -> None:
+    # the budget pass (mem-6): per state of the mem-4 config, its T and L lines written through each arm's Apply; testbed sample builds the entries
+    prior_config = json.loads(args.prior.read_text())
+    chains_config = json.loads(args.lines_from.read_text())
+    states: dict[str, dict[str, Any]] = {}
+    for name, spec in chains_config["states"].items():
+        lines = {"T": spec["memories"]["chainT"]["notes"], "L": spec["memories"]["chainL"]["notes"]}
+        a, b = spec["memories"]["chainT"]["a"], spec["memories"]["chainT"]["b"]
+        memories_spec: dict[str, Any] = {}
+        for arm in args.arms:
+            kind, _, size = arm.partition(":")
+            apply = {"none": "truncate", "truncate": "truncate", "compress": f"compress[model={args.compress_model}]"}[kind]
+            budget_size = int(size) if size else None
+            for text in args.sequences:
+                lessons = [lines[kind_of] for kind_of in sequence(text)]
+                writes = {"lessons": lessons, "apply": apply, "budget": budget_size, "scheduler": args.scheduler}
+                memories_spec[f"budget_{kind}{size}_{text}"] = {"writes": writes, "levels": [LEVEL], "arm": f"{kind}{size}", "chain": sequence(text), "a": a, "b": b}
+        states[name] = {"game": spec["game"], "actions": spec["actions"], "class": spec["class"], "memories": memories_spec}
+    meta = {"pass": "budget", "prior": str(args.prior), "lines_from": str(args.lines_from), "arms": list(args.arms), "sequences": list(args.sequences)}
+    meta |= {"scheduler": args.scheduler, "compress_model": args.compress_model}
+    args.out.write_text(json.dumps(config(states, args.samples, args.first_seed, meta, prior_config["actor"]), indent=1) + "\n")
+    print(f"{len(states)} states, arms {list(args.arms)}, sequences {list(args.sequences)}, {args.samples} samples each; wrote {args.out}")
+
+
 def analyse(args: argparse.Namespace) -> None:
     # several memory passes on the same states (mem-1 and mem-1b) are read together, the cells of a state joined by its name
     if len(args.config) != len(args.results):
@@ -314,6 +349,10 @@ def analyse(args: argparse.Namespace) -> None:
                     missing += 1
                     continue
                 records[(name, memory)], specs[(name, memory)] = cell, setup
+                entry = results / f"{name}_{memory}_{LEVEL}" / "entry.json"
+                if "writes" in setup and entry.exists():
+                    # the entry the Apply built (mem-6), for the lines it still holds
+                    specs[(name, memory)] = setup | {"entry": json.loads(entry.read_text())["entry"]}
     if missing:
         print(f"{missing} cells not complete: left out")
     present = [memory for memory in MEMORIES + EXTRA if any(m == memory for _, m in records)]
@@ -351,6 +390,7 @@ def analyse(args: argparse.Namespace) -> None:
         updates(names, records, specs, best, rng)
         chains(names, records, specs, best, rng)
         loops(names, records, best, rng)
+        budgets(names, records, specs, best, rng)
 
 
 def updates(
@@ -445,6 +485,49 @@ def loops(names: list[str], records: dict[tuple[str, str], list[dict[str, Any]]]
         print(f"   {'':9} last round minus 1 - p {difference(last, rng)} over {len(here)} states{lock}")
 
 
+def budgets(
+    names: list[str],
+    records: dict[tuple[str, str], list[dict[str, Any]]],
+    specs: dict[tuple[str, str], dict[str, Any]],
+    best: dict[str, set[str]],
+    rng: np.random.Generator,
+) -> None:
+    # mem-6: per arm and sequence the shares of the best moves and of b and the T and L lines the built entry still holds (whole lines); per arm D =
+    # T7L3 - L7T3, and each arm minus none, paired by state
+    def share(name: str, memory: str, moves: set[str]) -> float:
+        cell = records[(name, memory)]
+        return sum(record["action"] in moves for record in cell) / len(cell)
+
+    memories = list(dict.fromkeys(memory for _, memory in sorted(records) if memory.startswith("budget_")))
+    arms = list(dict.fromkeys(memory.split("_")[1] for memory in memories))
+    for memory in memories:
+        here = [name for name in names if (name, memory) in records]
+        if not here:
+            continue
+        b_shares = [share(name, memory, {specs[(name, memory)]["b"]}) for name in here]
+        whole = {kind: [] for kind in "TL"}
+        for name in here:
+            setup = specs[(name, memory)]
+            lessons = dict(zip(setup["chain"], setup["writes"]["lessons"]))
+            lines = setup.get("entry", "").split(SEPARATOR)
+            for kind, text in lessons.items():
+                whole[kind].append(sum(line == text for line in lines))
+        held = ", ".join(f"{kind} {np.mean(values):.1f}" for kind, values in whole.items() if values)
+        print(f"   {memory:24} best {interval([share(name, memory, best[name]) for name in here], rng)}, b {interval(b_shares, rng)}; whole lines kept: {held}")
+    for arm in arms:
+        first, second = f"budget_{arm}_T7L3", f"budget_{arm}_L7T3"
+        here = [name for name in names if (name, first) in records and (name, second) in records]
+        if here:
+            paired = [share(name, first, best[name]) - share(name, second, best[name]) for name in here]
+            print(f"   D {arm:12} T7L3 - L7T3 (paired) {difference(paired, rng)} over {len(here)} states")
+        for text in ("T10", "T7L3", "L7T3"):
+            this, base = f"budget_{arm}_{text}", f"budget_none_{text}"
+            here = [name for name in names if (name, this) in records and (name, base) in records]
+            if here and arm != "none":
+                paired = [share(name, this, best[name]) - share(name, base, best[name]) for name in here]
+                print(f"   {arm:14} minus none, {text}: {difference(paired, rng)}")
+
+
 def build_arguments(commands: argparse._SubParsersAction) -> None:
     # testbed build memory prior | memories | loop
     one = commands.add_parser("prior", help="write the prior pass's config")
@@ -478,6 +561,17 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     four.add_argument("--first-seed", type=int, default=5000)
     four.add_argument("--out", type=Path, required=True)
     four.set_defaults(run=loop)
+    five = commands.add_parser("budget", help="write the budget pass's config (mem-6)")
+    five.add_argument("--prior", type=Path, required=True, help="the prior pass's config (for its actor)")
+    five.add_argument("--lines-from", type=Path, required=True, help="the mem-4 config: its states, T and L lines, a and b")
+    five.add_argument("--arms", nargs="+", default=["none", "truncate:200", "truncate:500", "compress:200", "compress:500"], help="Apply:budget, or none")
+    five.add_argument("--sequences", nargs="+", default=["T10", "T7L3", "L7T3"])
+    five.add_argument("--scheduler", default="constant[beta=0.25]", help="the step of each write, as in training (default the actor's default)")
+    five.add_argument("--compress-model", default="gemini:gemini-3.5-flash-lite[thinking_enabled=True]", help="the model of the compress Apply (default the actor's)")
+    five.add_argument("--samples", type=int, default=10)
+    five.add_argument("--first-seed", type=int, default=6000)
+    five.add_argument("--out", type=Path, required=True)
+    five.set_defaults(run=budget)
 
 
 def analyse_arguments(parser: argparse.ArgumentParser) -> None:
