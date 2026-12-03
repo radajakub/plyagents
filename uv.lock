@@ -1260,7 +1260,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "plybench", extras = ["api", "viz", "store"], specifier = ">=5.4.1,<6" },
+    { name = "plybench", extras = ["api", "viz", "store"], specifier = ">=5.4.2,<6" },
     { name = "plyllm", specifier = ">=1.7.0,<2" },
 ]
 
@@ -1273,7 +1273,7 @@ dev = [
 
 [[package]]
 name = "plybench"
-version = "5.4.1"
+version = "5.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "clankers" },
@@ -1285,9 +1285,9 @@ dependencies = [
     { name = "scipy" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/05/c9/7041da5e73da8b52910145c4fb30a023b84409db18fbb30d9d312f77ea4a/plybench-5.4.1.tar.gz", hash = "sha256:da8958ec7dd2ea5a155abcb36c924d506a4db7924ae429f343f06259f2e590c7", size = 442918, upload-time = "2026-12-03T15:00:45.143Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d8/62/3079edcdd04a4a2e36e8575d98069df809413b98f0180bd3e45a20e40c8b/plybench-5.4.2.tar.gz", hash = "sha256:4fb338d205155b6e1a24484c10d94db6092eb87d59e2f099d6c698b67d784eed", size = 450287, upload-time = "2026-12-03T20:01:39.133Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e3/ab/bf68b90ad3d95a8cf33cad3a02e9f36e66f5e8a566219c327a0be3b8be07/plybench-5.4.1-py3-none-any.whl", hash = "sha256:f28380d43bb5f6621d9d4a9f76ca27051b4998d70e939c7e337154c5bc30b889", size = 247783, upload-time = "2026-12-03T15:00:43.276Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/28/8e3bcc53df33daa60843165c38dd78dc4357decc93dca5ea2665234bb171/plybench-5.4.2-py3-none-any.whl", hash = "sha256:0eb089a284db32f1f4d7626f4dde62dad19a6a4c2ccda960e8fca7cb63c3a3bf", size = 253699, upload-time = "2026-12-03T20:01:37.691Z" },
 ]
 
 [package.optional-dependencies]
@@ -1342,11 +1342,11 @@ vllm = [
 
 [[package]]
 name = "plystore"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0f/0d/8aabdcec414da91d9ca38414cd716bd87ed874aca7b3776ac19b12a2b6e1/plystore-0.1.0.tar.gz", hash = "sha256:643747b22b13d658d327fbb0007ad5cbee5577c23e83002308af0122c9ed38dc", size = 84853, upload-time = "2026-11-21T15:07:15.065Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fc/11/58f8b677dd9d874344a14422a004936767a053abbffba19bf3d393b79d97/plystore-0.2.0.tar.gz", hash = "sha256:2523edc2b4e13223d42ad17b2724e3068466975f7ef467b3bd2cf9bb00a1e135", size = 101668, upload-time = "2026-12-03T19:57:15.097Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4b/a4/180ca5f4d3e2d2c6c36cc1c86d85c20036f80dd31fd0757be2350cba05d9/plystore-0.1.0-py3-none-any.whl", hash = "sha256:b5f846558270107e4fd3bcee0c3a963e59167afd81e2eba81398b743889ed300", size = 46448, upload-time = "2026-11-21T15:07:13.808Z" },
+    { url = "https://files.pythonhosted.org/packages/45/ac/6db09f6f1f6ae483a0775eafe0a21d5514a80ba3d6c37fe82bf300b18c70/plystore-0.2.0-py3-none-any.whl", hash = "sha256:192780765f165a4c49918f6ac0ae9ea0d5690c7ae51bcf85bfba8ea7dee39d22", size = 51964, upload-time = "2026-12-03T19:57:14.104Z" },
 ]
 
 [package.optional-dependencies]
