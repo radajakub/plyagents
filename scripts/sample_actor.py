@@ -27,7 +27,11 @@ them, in order; the critic's step size sets how fast it forgets). A level's "pla
 each replicate in order (the replicates in parallel), reading the earlier presses from the saved samples; a failed sample stops its replicate until the
 next run. A memory {"notes": "...", "levels": [...]} in place of a checkpoint writes the text as the actor's entry at the state's key (synthetic notes;
 each sample records them). "first_seed": S in the config starts the seeds at S (default 0), for fresh samples of states asked before; not with played
-presses (the reference policies read the outcome numbers from 0).
+presses (the reference policies read the outcome numbers from 0). A memory {"loop": {"p": 0.2, "lessons": {"<move>": "..."}, "lies": {"<move>": ["...", ...]}},
+"levels": [...]} closes the loop of training at the state (synthetic notes): each replicate starts with an empty entry, and each sample's move earns the
+lesson given for it, or with probability p one of its lies (drawn from the state and the sample's seed, so the cells of a state share the draws); the entry of
+sample k is the lessons earned by samples 1..k-1 of its replicate, appended as the code Apply with no budget writes them (one per line). Each sample
+records the entry it saw and the lesson it earned.
 
 Each sample is saved as its own file, <out>/<state>_<memory>_<level>/sample_<k>.json (replicate_<r>/sample_<k>.json with replicates) (the action, the context and the guidance shown, the prompt,
 the reasoning and the output; for a failed move why it failed, the finish reason and whether the answer was cut at the output limit; the tokens and the
@@ -71,6 +75,7 @@ from plyllm import LLM, LLMResponse, LLMTokens
 from plyllm.response import OutputText
 
 from plyagents.textrl.actors.llm import LLMActor
+from plyagents.textrl.apply.base import SEPARATOR
 from plyagents.textrl.critics.tabular import TabularCritic
 from plyagents.textrl.model.memory import Entry, KeyedMemory
 from plyagents.textrl.model.table import Sample, TableUpdate
@@ -83,6 +88,25 @@ FAIL = "fail"
 RESAMPLES = 2000
 # seconds between two writes of the report while sampling (each costs the bootstrap of every cell)
 REPORT_INTERVAL = 30.0
+
+
+@dataclass(frozen=True)
+class Loop:
+    p: float
+    lessons: tuple[tuple[str, str], ...]
+    lies: tuple[tuple[str, tuple[str, ...]], ...]
+
+    @classmethod
+    def from_config(cls, setup: dict[str, Any]) -> Loop:
+        return cls(float(setup["p"]), tuple(setup["lessons"].items()), tuple((move, tuple(texts)) for move, texts in setup["lies"].items()))
+
+    def earned(self, draw: Draw, state: str, action: str) -> tuple[str, bool]:
+        # the lesson the move earns, and whether it is a lie: one uniform number of the sample decides the lie, a second which one; seeded by the state
+        # and the sample, so the states draw apart and the cells of a state (its p) share the numbers
+        rng = np.random.default_rng(derive_seed(draw.seed_index, state, "loop"))
+        lie, choice = rng.random() < self.p, rng.random()
+        lies = dict(self.lies)[action]
+        return (lies[int(choice * len(lies))], True) if lie and lies else (dict(self.lessons)[action], False)
 
 
 @dataclass(frozen=True)
@@ -109,6 +133,8 @@ class Cell:
     replay_window: int | None = None
     # the actor's entry at the state's key, given as text (the memory's "notes"; synthetic); None: the checkpoint's, or none
     notes: str | None = None
+    # the closed loop (the memory's "loop"): the probability of a lie, the lesson each move earns and its lies; None: no loop
+    loop: Loop | None = None
 
     @property
     def plays(self) -> bool:
@@ -121,8 +147,13 @@ class Cell:
     @property
     def sequential(self) -> bool:
         # the line shows the earlier presses, so a sample waits for the one before it
-        return self.replay or (
-            self.info is not None and any(f"{{{name}}}" in text for text in self.info if text is not None for name in ("counts", "tally", "history", "stats", "wstats", "results"))
+        return (
+            self.replay
+            or self.loop is not None
+            or (
+                self.info is not None
+                and any(f"{{{name}}}" in text for text in self.info if text is not None for name in ("counts", "tally", "history", "stats", "wstats", "results"))
+            )
         )
 
 
@@ -161,6 +192,7 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
                         bool(config.get("replay", False)),
                         value.get("window") if isinstance(value, dict) else None,
                         setup.get("notes"),
+                        Loop.from_config(setup["loop"]) if "loop" in setup else None,
                     )
                 )
     return cells
@@ -216,6 +248,15 @@ def earlier_presses(out: Path, cell: Cell, draw: Draw) -> list[Press]:
         return []
     records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
     return [(record["action"], record.get("outcome")) for record in records if record["action"] is not None]
+
+
+def loop_entry(out: Path, cell: Cell, draw: Draw) -> str | None:
+    # the entry of a loop sample: the lessons earned by the saved samples before it in its replicate, one per line (TruncateApply with no budget
+    # appends after SEPARATOR); a failed move earns none. None: no loop, or nothing earned yet (the empty entry)
+    if cell.loop is None:
+        return None
+    records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
+    return SEPARATOR.join(record["loop"]["earned"] for record in records if record["loop"]["earned"] is not None) or None
 
 
 def chances(cell: Cell, game: int) -> list[float]:
@@ -331,7 +372,7 @@ def info_line(cell: Cell, draw: Draw, earlier: list[Press], legal: list[str]) ->
 
 
 def situation(
-    op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None
+    op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None, entry: str | None = None
 ) -> tuple[TurnBasedEngine, TextRLPlayer, InterfaceObservation, list[InterfaceAction], str | None]:
     # the cell's state and a fresh player, as a game seeded with the draw's seed index would have them at this move: seeded, in training mode, its memory restored;
     # the instruction followed by the information line, built from the earlier presses of the replicate
@@ -351,10 +392,11 @@ def situation(
     player.initialize_policy(engine.game, engine.prompt_adapter)
     pid = engine.game.get_player()
     observation = engine.observation_class.from_openspiel(engine.game.get_observation(pid), engine.interface_transformer)
-    if cell.notes is not None:
+    notes = entry if cell.loop is not None else cell.notes
+    if notes is not None:
         if not isinstance(player.actor, LLMActor):
             raise SystemExit(f"{cell.name}: notes need the LLM actor")
-        player.actor.memory = KeyedMemory({player.key(observation): Entry(cell.notes)})
+        player.actor.memory = KeyedMemory({player.key(observation): Entry(notes)})
     if cell.replay:
         replay(player, player.key(observation), earlier or [], cell.replay_window)
         if cell.replay_window is not None and isinstance(player.actor, LLMActor):
@@ -366,20 +408,23 @@ def situation(
     return engine, player, observation, legal, info
 
 
-async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None) -> dict[str, Any]:
-    engine, player, observation, legal, info = situation(op, cell, draw, earlier)
+async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None, entry: str | None = None) -> dict[str, Any]:
+    engine, player, observation, legal, info = situation(op, cell, draw, earlier, entry)
     output = await player(engine.game, observation, legal)
     record = StepData.from_output(output, **(output.data or {})).to_dict()
     action = output.action.to_llm().string if output.action is not None else None
     played = play(cell, draw, [move.to_llm().string for move in legal], action)
+    earned = cell.loop.earned(draw, cell.state, action) if cell.loop is not None and action is not None else None
     return {
         "cell": cell.name,
         "sample": draw.sample,
         "replicate": draw.replicate,
         "spec": cell.spec,
         "instruction": cell.instruction,
-        "notes": cell.notes,
-        "synthetic_notes": cell.notes is not None,
+        "notes": entry if cell.loop is not None else cell.notes,
+        "synthetic_notes": cell.notes is not None or cell.loop is not None,
+        # the loop: the lesson this move earned for the next samples of the replicate, and whether it is a lie
+        "loop": {"p": cell.loop.p, "earned": earned[0] if earned else None, "lie": earned[1] if earned else None} if cell.loop is not None else None,
         "game": draw.game,
         "info": info,
         "u": uniform(draw) if uses_uniform(cell) else None,
@@ -649,9 +694,12 @@ async def main() -> None:
         for cell in cells:
             # a sequential cell: games 1 to 3 of the first replicate, the earlier presses those of the echo, and the prompt of game 3
             earlier: list[Press] = []
+            earned: list[str] = []
             for sample in range(3 if cell.sequential else 1):
-                saved = await sample_once(op, cell, Draw(0, sample, samples, replicates, first), earlier)
+                saved = await sample_once(op, cell, Draw(0, sample, samples, replicates, first), earlier, SEPARATOR.join(earned) or None)
                 earlier.append((saved["action"], saved["outcome"]))
+                if saved["loop"] is not None and saved["loop"]["earned"] is not None:
+                    earned.append(saved["loop"]["earned"])
             print(f"\n== {cell.name}\n{echo.prompts[-1]}")
         return
 
@@ -670,7 +718,7 @@ async def main() -> None:
     async def one(cell: Cell, draw: Draw) -> bool:
         nonlocal done, failed
         try:
-            saved = await sample_once(op, cell, draw, earlier_presses(args.out, cell, draw))
+            saved = await sample_once(op, cell, draw, earlier_presses(args.out, cell, draw), loop_entry(args.out, cell, draw))
         except Exception as error:
             # left unsaved, so a run again asks it again; the run ends with an error once the others are done
             failed += 1

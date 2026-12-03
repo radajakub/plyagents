@@ -37,6 +37,11 @@ order (chain<sequence>, oldest first):
 - W: the lie without "Better: ..." (a warning only).
 analyse gives per chain the shares of the best moves and of b, and the contrasts TTTTL - LLLLT and TTTTW - WWWWT paired by state (above 0: the
 majority of the lessons decides; below 0: the last one).
+- loop (mem-5, its own subcommand, on the states of an earlier pass): the closed loop of training at each state, run by sample_actor.py (a memory
+  "loop"): a chain (replicate) starts with an empty entry, each round's move earns the oracle's lesson for it, or with probability p a lie that
+  flips the verdict and names a move ("<x> was a mistake ... Better: <c>." for a best move x, c any non-best move; "<x> is a best move ..." for a
+  non-best one), and the next round sees the lessons earned so far. analyse gives per round the share of chains that play a best move, the round-8
+  share against 1 - p, and lock-in: the share of chains with a lie that play no best move after it.
 
 Examples:
     uv run python scripts/perfect_memory.py prior --out experiments/actor_checks/perfect_memory_prior.json
@@ -48,6 +53,8 @@ Examples:
     uv run python scripts/perfect_memory.py analyse --config experiments/actor_checks/perfect_memory.json --results analysis/tac_actor_checks/perfect_memory
     uv run python scripts/perfect_memory.py analyse --config experiments/actor_checks/perfect_memory.json experiments/actor_checks/perfect_memory_b.json \\
         --results analysis/tac_actor_checks/perfect_memory analysis/tac_actor_checks/perfect_memory_b
+    uv run python scripts/perfect_memory.py loop --prior experiments/actor_checks/perfect_memory_prior.json --states-from experiments/actor_checks/perfect_memory.json \\
+        --first-seed 5000 --out experiments/actor_checks/perfect_memory_loop.json
     uv run python scripts/perfect_memory.py memories --prior experiments/actor_checks/perfect_memory_prior.json \\
         --prior-results analysis/tac_actor_checks/perfect_memory_prior --memories chainT chainL ... --states-from experiments/actor_checks/perfect_memory.json \\
         --played analysis/tac_actor_checks/perfect_memory --first-seed 4000 --out experiments/actor_checks/perfect_memory_chains.json
@@ -73,6 +80,7 @@ from plyagents.textrl.losses.oracle import OracleJudge
 from plyagents.textrl.model.assessment import Assessment
 from plyagents.textrl.model.step import TextRLStep
 
+# the actor of the prior pass unless --actor names another; the memory pass takes the prior pass's, so the two passes ask the same model
 ACTOR = "llm[model=gemini:gemini-3.5-flash-lite[thinking_enabled=True]{options}]"
 LEVEL = "E"
 OPTIONS = ",frame=eval"
@@ -128,8 +136,8 @@ def decision_states(op: PlyBench, game: str) -> tuple[list[tuple[int, int, list[
     return states, cache
 
 
-def config(states: dict[str, dict[str, Any]], samples: int, first_seed: int, meta: dict[str, Any]) -> dict[str, Any]:
-    return {"samples": samples, "first_seed": first_seed, "baseline": LEVEL, "actor": ACTOR, "levels": {LEVEL: OPTIONS}, "states": states, "perfect_memory": meta}
+def config(states: dict[str, dict[str, Any]], samples: int, first_seed: int, meta: dict[str, Any], actor: str) -> dict[str, Any]:
+    return {"samples": samples, "first_seed": first_seed, "baseline": LEVEL, "actor": actor, "levels": {LEVEL: OPTIONS}, "states": states, "perfect_memory": meta}
 
 
 def prior(args: argparse.Namespace) -> None:
@@ -144,14 +152,15 @@ def prior(args: argparse.Namespace) -> None:
         for index in sorted(rng.choice(len(paths), size=min(args.per_stratum, len(paths)), replace=False)):
             chosen[f"p{player}d{depth}s{index}"] = {"game": args.game, "actions": paths[index], "memories": {"empty": {"checkpoint": None, "levels": [LEVEL]}}}
     meta = {"pass": "prior", "seed": args.seed, "per_stratum": args.per_stratum, "strata": {f"p{p}d{d}": len(paths) for (p, d), paths in sorted(strata.items())}}
-    args.out.write_text(json.dumps(config(chosen, args.samples, 0, meta), indent=1) + "\n")
+    args.out.write_text(json.dumps(config(chosen, args.samples, 0, meta, args.actor), indent=1) + "\n")
     print(f"{len(states)} decision states in {len(strata)} strata; {len(chosen)} chosen, {args.samples} samples each; wrote {args.out}")
 
 
 def read_samples(results: Path) -> dict[str, list[dict[str, Any]]]:
     # cell -> its samples
     cells: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for path in results.glob("*/sample_*.json"):
+    # a loop's samples sit in replicate folders (<cell>/replicate_<r>/sample_<k>.json)
+    for path in results.glob("*/**/sample_*.json"):
         record = json.loads(path.read_text())
         cells[record["cell"]].append(record)
     return cells
@@ -304,11 +313,35 @@ def memories(args: argparse.Namespace) -> None:
     }
     if list(args.memories) != list(MEMORIES):
         meta |= {"memories": list(args.memories), "states_from": str(args.states_from) if args.states_from else None, "played": [str(path) for path in args.played]}
-    args.out.write_text(json.dumps(config(states, args.samples, args.first_seed, meta), indent=1) + "\n")
+    args.out.write_text(json.dumps(config(states, args.samples, args.first_seed, meta, prior_config["actor"]), indent=1) + "\n")
     print(
         f"prior: {len(conflict)} conflict, {len(agreement)} agreement, {partial} in between, of {len(prior_config['states'])} states; "
         f"chosen {len(chosen)} states, {len(args.memories)} memories, {args.samples} samples each; wrote {args.out}"
     )
+
+
+def loop(args: argparse.Namespace) -> None:
+    # the closed-loop pass (mem-5): per state, the lesson each legal move earns and its lies, one memory per p; sample_actor.py runs the loop
+    op = PlyBench(LLMConfig())
+    prior_config = json.loads(args.prior.read_text())
+    earlier = json.loads(args.states_from.read_text())
+    cache = load_or_solve(engine_at(op, next(iter(earlier["states"].values()))["game"], []).game)
+    states: dict[str, dict[str, Any]] = {}
+    for name, spec in earlier["states"].items():
+        engine, _, numbers, best = best_moves(op, spec["game"], spec["actions"], cache)
+        texts = lessons(engine, numbers)
+        others = sorted(set(numbers) - best)
+        # every best move's lesson ends the same way (the state's value), so any one gives the wording of "<x> is a best move here ..."
+        good = texts[sorted(best)[0]][len(sorted(best)[0]) :]
+        # the lie against a best move x names a non-best move c with c's grade and result; against a non-best move, it calls it a best move
+        lies = {x: [x + without_answer(texts[c])[len(c) :] + f" Better: {c}." for c in others] for x in sorted(best)}
+        lies |= {x: [x + good] for x in others}
+        memories_spec = {f"loop{round(p * 100)}": {"loop": {"p": p, "lessons": {x: texts[x] for x in sorted(numbers)}, "lies": lies}, "levels": [LEVEL]} for p in args.p}
+        states[name] = {"game": spec["game"], "actions": spec["actions"], "class": spec["class"], "memories": memories_spec}
+    meta = {"pass": "loop", "prior": str(args.prior), "states_from": str(args.states_from), "p": list(args.p), "chains": args.chains}
+    out = config(states, args.rounds, args.first_seed, meta, prior_config["actor"]) | {"replicates": args.chains}
+    args.out.write_text(json.dumps(out, indent=1) + "\n")
+    print(f"{len(states)} states, p {list(args.p)}, {args.chains} chains of {args.rounds} rounds each; wrote {args.out}")
 
 
 def bootstrap(values: list[float], rng: np.random.Generator) -> tuple[float, float, float]:
@@ -390,6 +423,7 @@ def analyse(args: argparse.Namespace) -> None:
                     print(f"   {'':9}   named move, {label}: {interval(group, rng)} over {len(group)} states")
         updates(names, records, specs, best, rng)
         chains(names, records, specs, best, rng)
+        loops(names, records, best, rng)
 
 
 def updates(
@@ -450,6 +484,40 @@ def chains(
             print(f"   best-move share {first} - {second} (paired) {difference(paired, rng)} over {len(here)} states")
 
 
+def loops(names: list[str], records: dict[tuple[str, str], list[dict[str, Any]]], best: dict[str, set[str]], rng: np.random.Generator) -> None:
+    # mem-5: per round, the share of a state's chains that play a best move (mean over states); the last round against 1 - p; lock-in: of the chains
+    # that earned a lie before the last round, the share that play no best move in any round after the first lie
+    memories = sorted({memory for _, memory in records if memory.startswith("loop")}, key=lambda memory: int(memory[4:]))
+    for memory in memories:
+        here = [name for name in names if (name, memory) in records]
+        if not here:
+            continue
+        by_chain = {name: defaultdict(dict) for name in here}
+        p = 0.0
+        for name in here:
+            for record in records[(name, memory)]:
+                by_chain[name][record["replicate"]][record["sample"]] = record
+                p = record["loop"]["p"]
+        rounds = max(record["sample"] for name in here for record in records[(name, memory)]) + 1
+        curve = []
+        for r in range(rounds):
+            shares = [
+                sum(chain[r]["action"] in best[name] for chain in by_chain[name].values() if r in chain) / sum(r in chain for chain in by_chain[name].values()) for name in here
+            ]
+            curve.append(interval(shares, rng))
+        print(f"   {memory:9} p {p}: best per round " + "; ".join(f"{r + 1}: {text}" for r, text in enumerate(curve)))
+        last = [sum(chain[rounds - 1]["action"] in best[name] for chain in by_chain[name].values()) / len(by_chain[name]) - (1 - p) for name in here]
+        locked, lied = 0, 0
+        for name in here:
+            for chain in by_chain[name].values():
+                first = next((k for k in sorted(chain) if chain[k]["loop"]["lie"] and k < rounds - 1), None)
+                if first is not None:
+                    lied += 1
+                    locked += not any(chain[k]["action"] in best[name] for k in sorted(chain) if k > first)
+        lock = f"; lock-in {locked} of {lied} chains with a lie ({locked / lied:.2f})" if lied else ""
+        print(f"   {'':9} last round minus 1 - p {difference(last, rng)} over {len(here)} states{lock}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -458,6 +526,7 @@ def main() -> None:
     one.add_argument("--per-stratum", type=int, default=20)
     one.add_argument("--samples", type=int, default=4)
     one.add_argument("--seed", type=int, default=0)
+    one.add_argument("--actor", default=ACTOR, help="the actor spec with {options} for the level's options (default Flash Lite with thinking)")
     one.add_argument("--out", type=Path, required=True)
     two = commands.add_parser("memories", help="read the prior pass and write the memory pass's config")
     two.add_argument("--prior", type=Path, required=True, help="the prior pass's config")
@@ -472,11 +541,19 @@ def main() -> None:
     two.add_argument("--states-from", type=Path, help="take the states of this memory pass's config instead of choosing them")
     two.add_argument("--played", type=Path, nargs="*", default=[], help="more results folders whose empty cells count as moves played without notes")
     two.add_argument("--out", type=Path, required=True)
+    four = commands.add_parser("loop", help="write the closed-loop pass's config (mem-5)")
+    four.add_argument("--prior", type=Path, required=True, help="the prior pass's config (for its actor)")
+    four.add_argument("--states-from", type=Path, required=True, help="take the states (and classes) of this memory pass's config")
+    four.add_argument("--p", type=float, nargs="+", default=[0.0, 0.2, 0.4], help="the probabilities of a lie, one memory each")
+    four.add_argument("--rounds", type=int, default=8)
+    four.add_argument("--chains", type=int, default=10)
+    four.add_argument("--first-seed", type=int, default=5000)
+    four.add_argument("--out", type=Path, required=True)
     three = commands.add_parser("analyse", help="the best-move shares of the memory pass")
     three.add_argument("--config", type=Path, nargs="+", required=True, help="memory pass configs on the same states (mem-1 and mem-1b)")
     three.add_argument("--results", type=Path, nargs="+", required=True, help="their --out folders, in the same order")
     args = parser.parse_args()
-    {"prior": prior, "memories": memories, "analyse": analyse}[args.command](args)
+    {"prior": prior, "memories": memories, "loop": loop, "analyse": analyse}[args.command](args)
 
 
 if __name__ == "__main__":
