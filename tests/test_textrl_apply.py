@@ -65,6 +65,12 @@ def test_compress_asks_once_with_the_share_and_cuts_an_over_long_answer(stub_cal
     assert write.compressed == "s" * 20 and write.cut
 
 
+def test_truncate_keeps_an_entry_that_fits_its_share_whole(calls):
+    # alpha 0.5 of 40 keeps 20 characters; an entry of 15 fits and is kept whole, not cut to its last 20 - 15 = 5 (a negative slice start)
+    [write] = _write(TruncateApply(), KeyedMemory({"z": Entry("012345678901234")}), [("z", "new")], calls)
+    assert write.compressed == "012345678901234" and write.new == "012345678901234\nnew" and not write.cut
+
+
 def test_compress_needs_no_call_when_the_entry_fits_its_share(stub_calls):
     calls, _, recorded = stub_calls([])
     [write] = _write(CompressApply(MODEL), KeyedMemory({"z": Entry("short")}), [("z", "lesson")], calls)
