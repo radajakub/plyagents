@@ -30,7 +30,8 @@ each sample records them). "first_seed": S in the config starts the seeds at S (
 presses (the reference policies read the outcome numbers from 0).
 
 Each sample is saved as its own file, <out>/<state>_<memory>_<level>/sample_<k>.json (replicate_<r>/sample_<k>.json with replicates) (the action, the context and the guidance shown, the prompt,
-the reasoning and the output), and a saved sample is not asked again, so a stopped run continues. A plyservice scripts job: --check --json prints
+the reasoning and the output; for a failed move why it failed, the finish reason and whether the answer was cut at the output limit; the tokens and the
+LLM seed), and a saved sample is not asked again, so a stopped run continues. A cut answer is a failed move like any other, not asked again. A plyservice scripts job: --check --json prints
 the plan and its problems (a memory without an entry for the state's key, counts shown from a checkpoint without counts); --job-report <path> keeps a
 report (plybench.report) of the cells with samples left when it starts while it works, and the tables printed at the end are the same: per cell
 the share of each action with a 95% Wilson interval and the entropy, and against the cell of the same state and memory at the baseline level the total variation distance (95% bootstrap interval) and
@@ -386,6 +387,14 @@ async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press]
         "action": action,
         "outcome": played[0] if played is not None else None,
         "win_probability": played[1] if played is not None else None,
+        # why the move failed (None when played) and whether the answer was cut at the output limit, so runaway reasoning is counted per cell
+        "failure": output.failure.value if output.failure is not None else None,
+        "finish_reason": output.finish_reason,
+        "truncated": output.truncated,
+        "input_tokens": output.input_tokens,
+        "output_tokens": output.output_tokens,
+        "reasoning_tokens": output.reasoning_tokens,
+        "llm_seed": output.llm_seed,
         "step": record,
     }
 
@@ -460,11 +469,16 @@ def compare(actions: list[str], baseline: list[str]) -> dict[str, float]:
     return {"tv": observed, "tv_low": float(low), "tv_high": float(high), "p_permutation": (extreme + 1) / (RESAMPLES + 1)}
 
 
+def runaway(records: list[dict[str, Any]]) -> dict[str, Any]:
+    # answers cut at the output limit and the mean output tokens, over the samples that record them; samples saved before 2026-12-02 do not (unknown, not 0)
+    known = [record for record in records if "truncated" in record]
+    tokens = [record["output_tokens"] for record in known if record.get("output_tokens") is not None]
+    return {"recorded": len(known), "truncated": sum(1 for record in known if record["truncated"]), "output_tokens_mean": float(np.mean(tokens)) if tokens else None}
+
+
 def status(cells: list[Cell], out: Path, baseline: str) -> dict[str, Any]:
-    saved: dict[str, list[str]] = {}
-    for cell in cells:
-        files = sorted((out / cell.name).glob("**/sample_*.json"))
-        saved[cell.name] = [json.loads(path.read_text())["action"] or FAIL for path in files]
+    records = {cell.name: [json.loads(path.read_text()) for path in sorted((out / cell.name).glob("**/sample_*.json"))] for cell in cells}
+    saved = {name: [record["action"] or FAIL for record in cell_records] for name, cell_records in records.items()}
     tables = []
     for cell in cells:
         actions = saved[cell.name]
@@ -474,6 +488,7 @@ def status(cells: list[Cell], out: Path, baseline: str) -> dict[str, Any]:
             action: {"share": count / len(actions), "low": wilson(count, len(actions))[0], "high": wilson(count, len(actions))[1]} for action, count in counts.most_common()
         }
         row["entropy_bits"] = entropy(counts)
+        row |= runaway(records[cell.name])
         base = next((other for other in cells if (other.state, other.memory, other.level) == (cell.state, cell.memory, baseline)), None)
         if base is not None and base is not cell and actions and saved[base.name]:
             row["against"] = base.name
@@ -564,9 +579,11 @@ def report(cells: list[Cell], out: Path, baseline: str, planned: int, samples: i
         line: dict[str, Any] = {"item": cell.name, "state": cell.state, "memory": cell.memory, "level": cell.level, "samples": row["samples"]}
         line |= {"entropy": row["entropy_bits"], "shares": shares, "against": row.get("against")}
         line |= {"tv": estimate(row["tv"], row["tv_low"], row["tv_high"]) if "tv" in row else None, "p": row.get("p_permutation")}
+        line |= {"truncated": f"{row['truncated']} of {row['recorded']}" if row["recorded"] else None, "output_tokens": row["output_tokens_mean"]}
         table.append(line)
     columns = [{"key": "item", "label": "cell", "name": True}] + [{"key": key, "label": key} for key in ("state", "memory", "level")]
     columns += [{"key": "samples", "label": "samples", "digits": 0}, {"key": "entropy", "label": "entropy (bits)", "digits": 2}, {"key": "shares", "label": "actions"}]
+    columns += [{"key": "truncated", "label": "cut at the output limit"}, {"key": "output_tokens", "label": "output tokens (mean)", "digits": 0}]
     columns += [{"key": "against", "label": "baseline"}, {"key": "tv", "label": "TV distance", "rate": True}, {"key": "p", "label": "permutation p", "digits": 4}]
     result.add_table(
         "actions per cell",
@@ -584,7 +601,12 @@ def print_tables(tables: dict[str, Any]) -> None:
     for row in tables["cells"]:
         shares = ", ".join(f"{action} {value['share']:.2f} [{value['low']:.2f}, {value['high']:.2f}]" for action, value in row["shares"].items())
         against = f"; TV vs {row['against']} {row['tv']:.2f} [{row['tv_low']:.2f}, {row['tv_high']:.2f}], permutation p {row['p_permutation']:.4f}" if "against" in row else ""
-        print(f"{row['cell']}: n {row['samples']}, entropy {row['entropy_bits']:.2f} bits{against}\n   {shares}")
+        cut = (
+            f", cut at the output limit {row['truncated']} of {row['recorded']}, output tokens {row['output_tokens_mean']:.0f}"
+            if row["recorded"] and row["output_tokens_mean"] is not None
+            else ""
+        )
+        print(f"{row['cell']}: n {row['samples']}, entropy {row['entropy_bits']:.2f} bits{cut}{against}\n   {shares}")
 
 
 async def main() -> None:
