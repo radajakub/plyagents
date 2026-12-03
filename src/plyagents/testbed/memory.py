@@ -44,9 +44,10 @@ majority of the lessons decides; below 0: the last one).
   share against 1 - p, and lock-in: the share of chains with a lie that play no best move after it.
 - budget (mem-6, its own subcommand, on the states and lines of the mem-4 config): ten writes of T and L into an empty entry through an Apply within
   a budget, the entry built by testbed sample before the samples (a memory "writes"): budget_<arm>_<sequence> for the arms none (no budget),
-  truncate<B> and compress<B> (the LLM shortens the old entry), and the sequences T10, T7L3 (a true majority, the lies last) and L7T3. analyse gives
-  per arm the shares of the best moves and of b, D = T7L3 - L7T3 paired by state (above 0: the entry still weighs all lessons), each arm minus none,
-  and how many T and L lines the built entries still hold.
+  truncate<B>, compress<B> (the LLM shortens the old entry) and rewrite<B> (mem-6b: the LLM writes the entry with the new lesson; no B: no
+  budget), and the sequences T10, T7L3 (a true majority, the lies last) and L7T3. analyse gives per arm the shares of the best moves and of b,
+  D = T7L3 - L7T3 paired by state (above 0: the entry still weighs all lessons), each arm minus none, and how many T and L lines the built
+  entries still hold.
 
 Examples:
     uv run python scripts/testbed.py build memory prior --out experiments/actor_checks/perfect_memory_prior.json
@@ -310,7 +311,7 @@ def budget(args: argparse.Namespace) -> None:
         memories_spec: dict[str, Any] = {}
         for arm in args.arms:
             kind, _, size = arm.partition(":")
-            apply = {"none": "truncate", "truncate": "truncate", "compress": f"compress[model={args.compress_model}]"}[kind]
+            apply = {"none": "truncate", "truncate": "truncate", "compress": f"compress[model={args.compress_model}]", "rewrite": f"rewrite[model={args.compress_model}]"}[kind]
             budget_size = int(size) if size else None
             for text in args.sequences:
                 lessons = [lines[kind_of] for kind_of in sequence(text)]
@@ -567,7 +568,7 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     five.add_argument("--arms", nargs="+", default=["none", "truncate:200", "truncate:500", "compress:200", "compress:500"], help="Apply:budget, or none")
     five.add_argument("--sequences", nargs="+", default=["T10", "T7L3", "L7T3"])
     five.add_argument("--scheduler", default="constant[beta=0.25]", help="the step of each write, as in training (default the actor's default)")
-    five.add_argument("--compress-model", default="gemini:gemini-3.5-flash-lite[thinking_enabled=True]", help="the model of the compress Apply (default the actor's)")
+    five.add_argument("--compress-model", default="gemini:gemini-3.5-flash-lite[thinking_enabled=True]", help="the model of the LLM Apply (compress, rewrite; default the actor's)")
     five.add_argument("--samples", type=int, default=10)
     five.add_argument("--first-seed", type=int, default=6000)
     five.add_argument("--out", type=Path, required=True)
