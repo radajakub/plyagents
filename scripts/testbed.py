@@ -1,0 +1,44 @@
+"""The testbed: test one component of TextRL at a time and analyse the samples (src/plyagents/testbed).
+
+    testbed sample --config <cells.json> --out <folder>        sample the actor in fixed states (the cells; --check, --dry-run, --job-report)
+    testbed build memory prior | memories | loop ...           write the configs of the memory line (tac mem-1 to mem-5)
+    testbed analyse memory | bandit | policy ...               analyse saved samples: the memory line, bandit play (expl), a stated policy (rand)
+
+Each command's own --help describes its config and measures. Examples:
+    uv run python scripts/testbed.py sample --config experiments/actor_checks/perfect_memory_loop.json --out analysis/tac_actor_checks/perfect_memory_loop --check
+    uv run python scripts/testbed.py build memory loop --prior experiments/actor_checks/perfect_memory_prior.json \\
+        --states-from experiments/actor_checks/perfect_memory.json --out experiments/actor_checks/perfect_memory_loop.json
+    uv run python scripts/testbed.py analyse memory --config experiments/actor_checks/perfect_memory_chains.json --results analysis/tac_actor_checks/perfect_memory_chains
+    uv run python scripts/testbed.py analyse bandit --config experiments/actor_checks/bandit_in_context.json --results analysis/tac_actor_checks/bandit_in_context
+    uv run python scripts/testbed.py analyse policy --config experiments/actor_checks/stochastic_policy_three.json --results analysis/tac_actor_checks/stochastic_policy_three
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+
+from plyagents.testbed import bandit, memory, policy, sampling
+
+
+def main() -> None:
+    raw = argparse.RawDescriptionHelpFormatter
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=raw)
+    commands = parser.add_subparsers(dest="command", required=True)
+    sample = commands.add_parser("sample", help="sample the actor in fixed states", description=sampling.__doc__, formatter_class=raw)
+    sampling.arguments(sample)
+    build = commands.add_parser("build", help="write the configs of an experiment line").add_subparsers(dest="line", required=True)
+    memory.build_arguments(build.add_parser("memory", help="the memory line", description=memory.__doc__, formatter_class=raw).add_subparsers(dest="pass_", required=True))
+    analyse = commands.add_parser("analyse", help="analyse saved samples").add_subparsers(dest="line", required=True)
+    memory.analyse_arguments(analyse.add_parser("memory", help="the memory line", description=memory.__doc__, formatter_class=raw))
+    bandit.arguments(analyse.add_parser("bandit", help="bandit play (expl)", description=bandit.__doc__, formatter_class=raw))
+    policy.arguments(analyse.add_parser("policy", help="a stated stochastic policy (rand)", description=policy.__doc__, formatter_class=raw))
+    args = parser.parse_args()
+    if args.command == "sample":
+        asyncio.run(sampling.run(args))
+    else:
+        args.run(args)
+
+
+if __name__ == "__main__":
+    main()

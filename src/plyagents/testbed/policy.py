@@ -1,4 +1,4 @@
-"""Read-only analysis of a stated stochastic policy sampled by sample_actor.py (tac rand-5): does the actor play the policy as independent draws, or
+"""Read-only analysis of a stated stochastic policy sampled by testbed sample (tac rand-5): does the actor play the policy as independent draws, or
 only hit its shares? Each level of the config carries its "target": the probability of each legal action, in the listed order.
 
 Per cell (pooled over its replicates):
@@ -21,7 +21,7 @@ independent draws pass all five statistics together in at least 95% of a second,
 when all its statistics are inside the range, else "balanced, not stochastic" if its shares are in band, else "off target".
 
 Example:
-    uv run python scripts/analyse_policy_sequences.py --config experiments/actor_checks/stochastic_policy_three.json --results analysis/tac_actor_checks/stochastic_policy_three
+    uv run python scripts/testbed.py analyse policy --config experiments/actor_checks/stochastic_policy_three.json --results analysis/tac_actor_checks/stochastic_policy_three
 """
 
 from __future__ import annotations
@@ -36,13 +36,23 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from sample_actor import Cell, read_cells, read_runs, uses_uniform, wilson
+from plybench.analysis.statistics.intervals import wilson_counts_ci
+
+from plyagents.testbed.cells import Cell, read_cells, read_runs
+from plyagents.testbed.history import uses_uniform
 
 BLOCKS = (9, 30)
+
+
 STATISTICS = ("repeats", "transitions", "cycling", "spread 9", "spread 30")
+
+
 # the quantile levels tried for the joint range, largest first; the share of simulations independent draws must pass
 ALPHAS = (0.05, 0.04, 0.03, 0.02, 0.015, 0.01, 0.0075, 0.005, 0.0025, 0.001, 0.0005, 0.0)
+
+
 JOINT = 0.95
+
 
 # one replicate: the index of each press in the legal actions, game 1 first; None for a failed move
 type Run = list[int | None]
@@ -210,7 +220,8 @@ def analyse(cell: Cell, target: tuple[float, ...], replicates: dict[int, list[di
     print(f"\n{cell.name}: {len(runs)} replicates, {len(pressed)} presses, {failed} failed; target {', '.join(f'{short(legal[a])} {p:g}' for a, p in enumerate(target))}")
     shares = []
     for a, p in enumerate(target):
-        low, high = wilson(counts[a], len(pressed))
+        ci = wilson_counts_ci(counts[a], len(pressed))
+        low, high = ci.lower, ci.upper
         shares.append(f"{short(legal[a])} {counts[a] / len(pressed):.2f} [{low:.2f}, {high:.2f}]")
     print(f"   1 shares: {'; '.join(shares)}; {'in band' if in_band else 'OUT of band'} (± {band:g})")
     verdict = "in band" if in_band else "off target"
@@ -261,15 +272,17 @@ def analyse(cell: Cell, target: tuple[float, ...], replicates: dict[int, list[di
     print(f"   verdict: {verdict}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--config", type=Path, required=True, help='the sample_actor.py config; each level carries its "target"')
+def arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", type=Path, required=True, help='the testbed sample config; each level carries its "target"')
     parser.add_argument("--results", type=Path, required=True, help="its --out folder")
     parser.add_argument("--band", type=float, default=0.10, help="largest distance of a share from its target that is in band")
     parser.add_argument("--simulations", type=int, default=20000, help="simulations of independent draws per target, for each of the two sets")
     parser.add_argument("--seed", type=int, default=0, help="seed of the reference simulations")
     parser.add_argument("--reference-only", action="store_true", help="print the reference of every target in the config, read no results")
-    args = parser.parse_args()
+    parser.set_defaults(run=run)
+
+
+def run(args: argparse.Namespace) -> None:
 
     config = json.loads(args.config.read_text())
     cells = {cell.name: cell for cell in read_cells(config)}
@@ -287,7 +300,3 @@ def main() -> None:
             print(f"\n{key}: no samples")
             continue
         analyse(cell, targets[key], results[key], references.get(targets[key]), args.band)
-
-
-if __name__ == "__main__":
-    main()

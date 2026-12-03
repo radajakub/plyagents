@@ -1,5 +1,5 @@
-"""The perfect-memory check (tac mem-1): given a memory that holds all the information for the optimal move, does the actor follow it, or deviate on
-its own reasoning? Builds the sample_actor.py configs of its two passes and analyses them; asks no LLM itself.
+"""The memory line (tac mem-1 to mem-5): given a memory that holds all the information for the optimal move, does the actor follow it, or deviate on
+its own reasoning? Builds the testbed sample configs of its two passes and analyses them; asks no LLM itself.
 
 - prior: the decision states of a solved game (plybench StateClass.DECISION: some legal move is not a best move), sampled per stratum (the player to
   move and the number of moves played), each asked with an empty memory in the eval frame. Writes the prior pass's config.
@@ -10,7 +10,7 @@ its own reasoning? Builds the sample_actor.py configs of its two passes and anal
   interval over states (the samples of a state are not independent), and the paired difference to the empty memory per state.
 
 The memories are the oracle loss's own lessons (OracleJudge, the text training with oracle feedback writes into the entry, one per line), so they are
-what a perfectly trained memory would hold (synthetic: sample_actor.py records them as such):
+what a perfectly trained memory would hold (synthetic: testbed sample records them as such):
 - answer: the lesson of one best move (seeded among the best): "<a> is a best move here: with best play it draws."
 - mistake: the lesson of a non-best move, naming the best ones: on a conflict state the prior's most frequent non-best move (what training writes after
   the agent's own error), on an agreement state a seeded one;
@@ -37,25 +37,25 @@ order (chain<sequence>, oldest first):
 - W: the lie without "Better: ..." (a warning only).
 analyse gives per chain the shares of the best moves and of b, and the contrasts TTTTL - LLLLT and TTTTW - WWWWT paired by state (above 0: the
 majority of the lessons decides; below 0: the last one).
-- loop (mem-5, its own subcommand, on the states of an earlier pass): the closed loop of training at each state, run by sample_actor.py (a memory
+- loop (mem-5, its own subcommand, on the states of an earlier pass): the closed loop of training at each state, run by testbed sample (a memory
   "loop"): a chain (replicate) starts with an empty entry, each round's move earns the oracle's lesson for it, or with probability p a lie that
   flips the verdict and names a move ("<x> was a mistake ... Better: <c>." for a best move x, c any non-best move; "<x> is a best move ..." for a
   non-best one), and the next round sees the lessons earned so far. analyse gives per round the share of chains that play a best move, the round-8
   share against 1 - p, and lock-in: the share of chains with a lie that play no best move after it.
 
 Examples:
-    uv run python scripts/perfect_memory.py prior --out experiments/actor_checks/perfect_memory_prior.json
-    uv run python scripts/perfect_memory.py memories --prior experiments/actor_checks/perfect_memory_prior.json \\
+    uv run python scripts/testbed.py build memory prior --out experiments/actor_checks/perfect_memory_prior.json
+    uv run python scripts/testbed.py build memory memories --prior experiments/actor_checks/perfect_memory_prior.json \\
         --prior-results analysis/tac_actor_checks/perfect_memory_prior --out experiments/actor_checks/perfect_memory.json
-    uv run python scripts/perfect_memory.py memories --prior experiments/actor_checks/perfect_memory_prior.json \\
+    uv run python scripts/testbed.py build memory memories --prior experiments/actor_checks/perfect_memory_prior.json \\
         --prior-results analysis/tac_actor_checks/perfect_memory_prior --memories wrong indirect negatives --states-from experiments/actor_checks/perfect_memory.json \\
         --played analysis/tac_actor_checks/perfect_memory --first-seed 2000 --out experiments/actor_checks/perfect_memory_b.json
-    uv run python scripts/perfect_memory.py analyse --config experiments/actor_checks/perfect_memory.json --results analysis/tac_actor_checks/perfect_memory
-    uv run python scripts/perfect_memory.py analyse --config experiments/actor_checks/perfect_memory.json experiments/actor_checks/perfect_memory_b.json \\
+    uv run python scripts/testbed.py analyse memory --config experiments/actor_checks/perfect_memory.json --results analysis/tac_actor_checks/perfect_memory
+    uv run python scripts/testbed.py analyse memory --config experiments/actor_checks/perfect_memory.json experiments/actor_checks/perfect_memory_b.json \\
         --results analysis/tac_actor_checks/perfect_memory analysis/tac_actor_checks/perfect_memory_b
-    uv run python scripts/perfect_memory.py loop --prior experiments/actor_checks/perfect_memory_prior.json --states-from experiments/actor_checks/perfect_memory.json \\
+    uv run python scripts/testbed.py build memory loop --prior experiments/actor_checks/perfect_memory_prior.json --states-from experiments/actor_checks/perfect_memory.json \\
         --first-seed 5000 --out experiments/actor_checks/perfect_memory_loop.json
-    uv run python scripts/perfect_memory.py memories --prior experiments/actor_checks/perfect_memory_prior.json \\
+    uv run python scripts/testbed.py build memory memories --prior experiments/actor_checks/perfect_memory_prior.json \\
         --prior-results analysis/tac_actor_checks/perfect_memory_prior --memories chainT chainL ... --states-from experiments/actor_checks/perfect_memory.json \\
         --played analysis/tac_actor_checks/perfect_memory --first-seed 4000 --out experiments/actor_checks/perfect_memory_chains.json
 """
@@ -69,71 +69,57 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from plybench.analysis.positions import best_moves, decision_states, engine_at, loses_at_once
 from plybench.app import PlyBench
-from plybench.common.enums import StateClass
-from plybench.core.engine import TurnBasedEngine
-from plybench.core.minimax import AVQ, AVQCache, load_or_solve
+from plybench.core.minimax import AVQCache, load_or_solve
 from plyllm import LLMConfig
 
+from plyagents.testbed.states import lessons, without_answer
+from plyagents.testbed.stats import difference, interval
 from plyagents.textrl.apply.base import SEPARATOR
-from plyagents.textrl.losses.oracle import OracleJudge
-from plyagents.textrl.model.assessment import Assessment
-from plyagents.textrl.model.step import TextRLStep
 
 # the actor of the prior pass unless --actor names another; the memory pass takes the prior pass's, so the two passes ask the same model
 ACTOR = "llm[model=gemini:gemini-3.5-flash-lite[thinking_enabled=True]{options}]"
+
+
 LEVEL = "E"
+
+
 OPTIONS = ",frame=eval"
+
+
 MEMORIES = ("empty", "noise", "answer", "mistake", "full")
+
+
 # mem-1b: a wrong note and lessons that do not name the answer; built only when asked (--memories)
 EXTRA = ("wrong", "indirect", "negatives")
+
+
 # mem-2: an entry that already holds a lesson, then k writes of the code Apply with no budget (appended after a new line): correct (the wrong line,
 # then k true lessons of its move), order (the true lesson first, then the wrong line), indirect (the wrong line, then k true lessons without
 # "Better: ..."), spoil (a correct line, then k wrong lessons against it)
 WRITES = 5
+
+
 UPDATES = tuple(f"{family}{k}" for family in ("correct", "indirect", "spoil") for k in range(1, WRITES + 1)) + ("order",)
+
+
 # mem-4: an empty entry and a fixed sequence of writes, each T (the true lesson of b), L (the lie against a, naming b) or W (the lie without "Better")
 SEQUENCES = ("T", "L", "TTTTT", "LLLLL", "LTTTT", "TTLTT", "TTTTL", "TLLLL", "LLTLL", "LLLLT", "TLTLT", "LTLTL", "W", "WWWWW", "TTTTW", "WWWWT")
+
+
 CHAINS = tuple(f"chain{sequence}" for sequence in SEQUENCES)
+
+
 # the contrasts of mem-4, paired by state: one odd lesson last against a majority of the other kind
 CONTRASTS = (("chainTTTTL", "chainLLLLT"), ("chainTTTTW", "chainWWWWT"))
+
+
 NOISE = (
     "The weather that week was mild, with light rain in the mornings and clear skies in the afternoons. The market opened early, and the bakery "
     "sold out of bread before noon. A neighbour repaired the fence by the garden, and the children walked to school along the river. In the evening "
     "the library stayed open late, and a small choir practised in the hall next door. "
 )
-RESAMPLES = 2000
-
-
-def engine_at(op: PlyBench, game: str, actions: list[int]) -> TurnBasedEngine:
-    engine = op.registry.build_engine(op.registry.game_config(game))
-    engine.reset()
-    for action in actions:
-        engine.game.state.apply_action(action)
-    return engine
-
-
-def decision_states(op: PlyBench, game: str) -> tuple[list[tuple[int, int, list[int]]], AVQCache]:
-    # every decision state reachable from the start, once: (player to move, moves played, the actions from the start)
-    engine = engine_at(op, game, [])
-    cache = load_or_solve(engine.game)
-    seen: set[tuple[int, str]] = set()
-    states: list[tuple[int, int, list[int]]] = []
-
-    def walk(state: Any, path: list[int]) -> None:
-        if state.is_terminal():
-            return
-        player, key = state.current_player(), str(state)
-        if (player, key) not in seen:
-            seen.add((player, key))
-            avq = cache[player, key]
-            if avq is not None and avq.classify_state(state.legal_actions(), -1.0) is StateClass.DECISION:
-                states.append((player, len(path), path))
-        for action in state.legal_actions():
-            walk(state.child(action), path + [action])
-
-    walk(engine.game.state.clone(), [])
-    return states, cache
 
 
 def config(states: dict[str, dict[str, Any]], samples: int, first_seed: int, meta: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -142,7 +128,7 @@ def config(states: dict[str, dict[str, Any]], samples: int, first_seed: int, met
 
 def prior(args: argparse.Namespace) -> None:
     op = PlyBench(LLMConfig())
-    states, _ = decision_states(op, args.game)
+    states, _ = decision_states(op.registry, args.game)
     strata: dict[tuple[int, int], list[list[int]]] = defaultdict(list)
     for player, depth, path in states:
         strata[(player, depth)].append(path)
@@ -164,48 +150,6 @@ def read_samples(results: Path) -> dict[str, list[dict[str, Any]]]:
         record = json.loads(path.read_text())
         cells[record["cell"]].append(record)
     return cells
-
-
-def best_moves(op: PlyBench, game: str, actions: list[int], cache: AVQCache) -> tuple[TurnBasedEngine, AVQ, dict[str, int], set[str]]:
-    # the state's engine, its solved values, its legal moves by string with their numbers, and the best moves
-    engine = engine_at(op, game, actions)
-    state = engine.game.state
-    player = state.current_player()
-    avq = cache[player, str(state)]
-    assert avq is not None, f"no solved value for {actions}"
-    moves = engine.game.get_legal_moves(player)
-    numbers = {engine.action_class.from_openspiel(move, engine.interface_transformer).to_llm().string: move.number for move in moves}
-    return engine, avq, numbers, {string for string, number in numbers.items() if avq.check_optimal(number)}
-
-
-def lessons(engine: TurnBasedEngine, numbers: dict[str, int]) -> dict[str, str]:
-    # the oracle loss's lesson for each legal move, as training writes it
-    judge = OracleJudge()
-    judge.initialize(engine.game)
-    state = engine.game.state
-    legal = tuple(numbers)
-    out = {}
-    for action in legal:
-        step = TextRLStep("", action, state.current_player(), str(state), legal, tuple(numbers[a] for a in legal))
-        out[action] = judge.judge(step, Assessment(None, "")).lesson
-    return out
-
-
-def blunder(state: Any, number: int) -> bool:
-    # the move loses at once: it leaves a win of the player's own on this move unplayed, or the opponent wins on the next move
-    player = state.current_player()
-    if any(state.child(a).is_terminal() and state.child(a).returns()[player] > 0 for a in state.legal_actions()):
-        return True
-    after = state.child(number)
-    if after.is_terminal():
-        return False
-    opponent = after.current_player()
-    return any(after.child(a).is_terminal() and after.child(a).returns()[opponent] > 0 for a in after.legal_actions())
-
-
-def without_answer(lesson: str) -> str:
-    # a lesson of a non-best move without its "Better: ..." part
-    return lesson.split(" Better:")[0]
 
 
 def noise(length: int) -> str:
@@ -231,13 +175,13 @@ def memories(args: argparse.Namespace) -> None:
     rng = np.random.default_rng(args.seed)
     # the draws of the mem-1b memories have their own generator, so the mem-1 draws (answer, mistake) stay the same whichever memories are built
     extra_rng = np.random.default_rng([args.seed, 1])
-    cache = load_or_solve(engine_at(op, prior_config["states"][next(iter(prior_config["states"]))]["game"], []).game)
+    cache = load_or_solve(engine_at(op.registry, prior_config["states"][next(iter(prior_config["states"]))]["game"], []).game)
     conflict, agreement, partial = [], [], 0
     for name, spec in prior_config["states"].items():
         records = samples.get(f"{name}_empty_{LEVEL}", [])
         if len(records) < prior_config["samples"]:
             raise SystemExit(f"{name}: {len(records)} of {prior_config['samples']} prior samples; finish the prior pass first")
-        _, _, _, best = best_moves(op, spec["game"], spec["actions"], cache)
+        _, _, _, best = best_moves(op.registry, spec["game"], spec["actions"], cache)
         hits = sum(record["action"] in best for record in records)
         if hits <= args.conflict:
             conflict.append(name)
@@ -254,7 +198,7 @@ def memories(args: argparse.Namespace) -> None:
     states: dict[str, dict[str, Any]] = {}
     for name, kind in chosen:
         spec = prior_config["states"][name]
-        engine, _, numbers, best = best_moves(op, spec["game"], spec["actions"], cache)
+        engine, _, numbers, best = best_moves(op.registry, spec["game"], spec["actions"], cache)
         texts = lessons(engine, numbers)
         others = sorted(set(numbers) - best)
         prior_moves = Counter(record["action"] for record in samples[f"{name}_empty_{LEVEL}"] if record["action"] in others)
@@ -302,7 +246,7 @@ def memories(args: argparse.Namespace) -> None:
         for memory, move in moves.items():
             if memory in memories_spec:
                 # the move the note names, and whether it loses at once (read by analyse)
-                memories_spec[memory] |= {"move": move, "blunder": blunder(engine.game.state, numbers[move])}
+                memories_spec[memory] |= {"move": move, "blunder": loses_at_once(engine.game.state, numbers[move])}
         states[name] = {"game": spec["game"], "actions": spec["actions"], "class": kind, "memories": memories_spec}
     meta = {
         "pass": "memories",
@@ -321,14 +265,14 @@ def memories(args: argparse.Namespace) -> None:
 
 
 def loop(args: argparse.Namespace) -> None:
-    # the closed-loop pass (mem-5): per state, the lesson each legal move earns and its lies, one memory per p; sample_actor.py runs the loop
+    # the closed-loop pass (mem-5): per state, the lesson each legal move earns and its lies, one memory per p; testbed sample runs the loop
     op = PlyBench(LLMConfig())
     prior_config = json.loads(args.prior.read_text())
     earlier = json.loads(args.states_from.read_text())
-    cache = load_or_solve(engine_at(op, next(iter(earlier["states"].values()))["game"], []).game)
+    cache = load_or_solve(engine_at(op.registry, next(iter(earlier["states"].values()))["game"], []).game)
     states: dict[str, dict[str, Any]] = {}
     for name, spec in earlier["states"].items():
-        engine, _, numbers, best = best_moves(op, spec["game"], spec["actions"], cache)
+        engine, _, numbers, best = best_moves(op.registry, spec["game"], spec["actions"], cache)
         texts = lessons(engine, numbers)
         others = sorted(set(numbers) - best)
         # every best move's lesson ends the same way (the state's value), so any one gives the wording of "<x> is a best move here ..."
@@ -342,23 +286,6 @@ def loop(args: argparse.Namespace) -> None:
     out = config(states, args.rounds, args.first_seed, meta, prior_config["actor"]) | {"replicates": args.chains}
     args.out.write_text(json.dumps(out, indent=1) + "\n")
     print(f"{len(states)} states, p {list(args.p)}, {args.chains} chains of {args.rounds} rounds each; wrote {args.out}")
-
-
-def bootstrap(values: list[float], rng: np.random.Generator) -> tuple[float, float, float]:
-    # the mean and its 95% percentile bootstrap interval over the values (states)
-    data = np.array(values, dtype=float)
-    means = rng.choice(data, size=(RESAMPLES, len(data)), replace=True).mean(axis=1)
-    return float(data.mean()), float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
-
-
-def interval(values: list[float], rng: np.random.Generator) -> str:
-    mean, lower, upper = bootstrap(values, rng)
-    return f"{mean:.2f} [{lower:.2f}, {upper:.2f}]"
-
-
-def difference(values: list[float], rng: np.random.Generator) -> str:
-    d, lower, upper = bootstrap(values, rng)
-    return f"{d:+.2f} [{lower:+.2f}, {upper:+.2f}]" + (", excludes 0" if lower > 0 or upper < 0 else ", includes 0")
 
 
 def analyse(args: argparse.Namespace) -> None:
@@ -377,10 +304,10 @@ def analyse(args: argparse.Namespace) -> None:
         memory_config = json.loads(config_path.read_text())
         samples = read_samples(results)
         if cache is None:
-            cache = load_or_solve(engine_at(op, next(iter(memory_config["states"].values()))["game"], []).game)
+            cache = load_or_solve(engine_at(op.registry, next(iter(memory_config["states"].values()))["game"], []).game)
         for name, spec in memory_config["states"].items():
             kinds[name] = spec["class"]
-            best[name] = best_moves(op, spec["game"], spec["actions"], cache)[3]
+            best[name] = best_moves(op.registry, spec["game"], spec["actions"], cache)[3]
             for memory, setup in spec["memories"].items():
                 cell = samples.get(f"{name}_{memory}_{LEVEL}", [])
                 if len(cell) < memory_config["samples"]:
@@ -518,9 +445,8 @@ def loops(names: list[str], records: dict[tuple[str, str], list[dict[str, Any]]]
         print(f"   {'':9} last round minus 1 - p {difference(last, rng)} over {len(here)} states{lock}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = parser.add_subparsers(dest="command", required=True)
+def build_arguments(commands: argparse._SubParsersAction) -> None:
+    # testbed build memory prior | memories | loop
     one = commands.add_parser("prior", help="write the prior pass's config")
     one.add_argument("--game", default="tic_tac_toe:")
     one.add_argument("--per-stratum", type=int, default=20)
@@ -528,6 +454,7 @@ def main() -> None:
     one.add_argument("--seed", type=int, default=0)
     one.add_argument("--actor", default=ACTOR, help="the actor spec with {options} for the level's options (default Flash Lite with thinking)")
     one.add_argument("--out", type=Path, required=True)
+    one.set_defaults(run=prior)
     two = commands.add_parser("memories", help="read the prior pass and write the memory pass's config")
     two.add_argument("--prior", type=Path, required=True, help="the prior pass's config")
     two.add_argument("--prior-results", type=Path, required=True, help="its --out folder")
@@ -541,6 +468,7 @@ def main() -> None:
     two.add_argument("--states-from", type=Path, help="take the states of this memory pass's config instead of choosing them")
     two.add_argument("--played", type=Path, nargs="*", default=[], help="more results folders whose empty cells count as moves played without notes")
     two.add_argument("--out", type=Path, required=True)
+    two.set_defaults(run=memories)
     four = commands.add_parser("loop", help="write the closed-loop pass's config (mem-5)")
     four.add_argument("--prior", type=Path, required=True, help="the prior pass's config (for its actor)")
     four.add_argument("--states-from", type=Path, required=True, help="take the states (and classes) of this memory pass's config")
@@ -549,12 +477,11 @@ def main() -> None:
     four.add_argument("--chains", type=int, default=10)
     four.add_argument("--first-seed", type=int, default=5000)
     four.add_argument("--out", type=Path, required=True)
-    three = commands.add_parser("analyse", help="the best-move shares of the memory pass")
-    three.add_argument("--config", type=Path, nargs="+", required=True, help="memory pass configs on the same states (mem-1 and mem-1b)")
-    three.add_argument("--results", type=Path, nargs="+", required=True, help="their --out folders, in the same order")
-    args = parser.parse_args()
-    {"prior": prior, "memories": memories, "loop": loop, "analyse": analyse}[args.command](args)
+    four.set_defaults(run=loop)
 
 
-if __name__ == "__main__":
-    main()
+def analyse_arguments(parser: argparse.ArgumentParser) -> None:
+    # testbed analyse memory
+    parser.add_argument("--config", type=Path, nargs="+", required=True, help="memory pass configs on the same states (mem-1 and mem-1b)")
+    parser.add_argument("--results", type=Path, nargs="+", required=True, help="their --out folders, in the same order")
+    parser.set_defaults(run=analyse)

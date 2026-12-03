@@ -457,7 +457,7 @@ def test_the_frame_sets_the_system_prompt_by_mode_and_a_script_can_replace_it(ti
             actor.initialize(tic_tac_toe.game, tic_tac_toe.prompt_adapter)
             asyncio.run(actor.act(_situation(tic_tac_toe, training=training), Greedy(), np.random.default_rng(0)))
             assert stub.systems[0] == (FRAMES[frame] if training else FRAMES[FrameLevel.EVAL])
-    # a script's system prompt replaces the frame (sample_actor's "system"), and the game's template is not changed for other players sharing it
+    # a script's system prompt replaces the frame (the testbed's "system"), and the game's template is not changed for other players sharing it
     stub = _scripted()
     actor = _actor(stub)
     actor.prompt.system = "You press buttons."

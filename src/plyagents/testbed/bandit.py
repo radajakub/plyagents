@@ -1,4 +1,4 @@
-"""Read-only analysis of bandit runs played by sample_actor.py (a config with "epoch_games"): per cell (state × level) and replicate, the gate of the
+"""Read-only analysis of bandit runs played by testbed sample (a config with "epoch_games"): per cell (state × level) and replicate, the gate of the
 exploration experiment (tac/50 §Gate) and how the actor explores.
 
 Per replicate (one run of N games):
@@ -23,11 +23,11 @@ With phases (the win probabilities change more than once, e.g. a "schedule"; tac
 - win-stay and lose-shift: the share of presses that repeat the button after a win, and that change it after a loss;
 and, paired by run on the same outcome numbers, the difference to UCB1 on all games in total regret and in mean adaptation time (negative: the
 actor is better; "excludes 0" when the interval does). The reference policies (UCB1 and epsilon-greedy 0.1, on all games and on the last 20, as
-sample_actor.py simulates them) are shown per state with the same measures.
+testbed sample simulates them) are shown per state with the same measures.
 
 Example:
-    uv run python scripts/analyse_bandit_play.py --config experiments/actor_checks/bandit_in_context.json --results analysis/tac_actor_checks/bandit_in_context
-    uv run python scripts/analyse_bandit_play.py --config experiments/actor_checks/bandit_statistics_switches.json --results analysis/tac_actor_checks/bandit_statistics_switches
+    uv run python scripts/testbed.py analyse bandit --config experiments/actor_checks/bandit_in_context.json --results analysis/tac_actor_checks/bandit_in_context
+    uv run python scripts/testbed.py analyse bandit --config experiments/actor_checks/bandit_statistics_switches.json --results analysis/tac_actor_checks/bandit_statistics_switches
 """
 
 from __future__ import annotations
@@ -40,18 +40,28 @@ from typing import Any
 
 from plybench.analysis.statistics.distribution import Distribution
 from plybench.analysis.statistics.intervals import t_ci
-from sample_actor import Cell, chances, outcome_number, read_cells, read_runs, simulate
+
+from plyagents.testbed.cells import Cell, read_cells, read_runs
+from plyagents.testbed.history import chances, outcome_number, simulate
 
 LAST = 25
+
+
 LOCK = 50
+
+
 WITHIN = 30
+
+
 # adaptation: at least HITS presses of the new best button in a window of WINDOW games; the best-button share at the end of a phase over its last END
 WINDOW, HITS, END = 5, 4, 10
+
+
 REFERENCES = (("UCB1", "ucb1", None), ("UCB1 last 20", "ucb1", 20), ("eps-greedy", "epsilon", None), ("eps-greedy last 20", "epsilon", 20))
 
 
 def chances_per_game(cell: Cell, games: int) -> dict[int, list[float]]:
-    # the win probability of each button in each game, as sample_actor.py plays it (the schedule, or the game's epoch)
+    # the win probability of each button in each game, as testbed sample plays it (the schedule, or the game's epoch)
     return {k: chances(cell, k) for k in range(1, games + 1)}
 
 
@@ -145,7 +155,7 @@ def phase_measures(pressed: list[int | None], won: list[bool | None], chance: di
 
 
 def reference_run(cell: Cell, policy: str, window: int | None, replicate: int, samples: int, buttons: int) -> dict[str, Any]:
-    # a reference policy on the run's outcome numbers, as sample_actor.py simulates it for the graphs
+    # a reference policy on the run's outcome numbers, as testbed sample simulates it for the graphs
     pressed = simulate(cell, policy, window, replicate, samples, buttons)
     won = [outcome_number(replicate * samples + k) < chances(cell, k + 1)[button] for k, button in enumerate(pressed)]
     return phase_measures(list(pressed), list(won), chance=chances_per_game(cell, samples))
@@ -183,13 +193,41 @@ def phase_table(name: str, runs: list[dict[str, Any]], ucb1: list[dict[str, Any]
             print(f"   minus UCB1 (paired), {label}: {ci.value:+.2f} [{ci.lower:+.2f}, {ci.upper:+.2f}], {verdict}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--config", type=Path, required=True, help="the sample_actor.py config of the runs (the games and epoch_games)")
+def phased_tables(cells: dict[str, Cell], runs: dict[str, dict[int, list[dict[str, Any]]]], samples: int) -> None:
+    # with more than one phase: the references per state on the replicates played, then each cell, complete runs only
+    shown: set[str] = set()
+    for name in sorted(runs):
+        cell, replicates = cells[name], runs[name]
+        complete = {r: records for r, records in replicates.items() if len(records) == samples}
+        if not complete or len(phases(chances_per_game(cell, samples))) < 2:
+            continue
+        legal = next(iter(complete.values()))[0]["legal"]
+        order = sorted(complete)
+        ucb1 = [reference_run(cell, "ucb1", None, r, samples, len(legal)) for r in order]
+        if cell.state not in shown:
+            shown.add(cell.state)
+            print(f"\n== {cell.state}: phases {phases(chances_per_game(cell, samples))} (first game, last game, best button)")
+            for label, policy, window in REFERENCES:
+                phase_table(label, [reference_run(cell, policy, window, r, samples, len(legal)) for r in order], None)
+        measured = []
+        for r in order:
+            records = complete[r]
+            pressed = [legal.index(record["action"]) if record["action"] is not None else None for record in records]
+            won = [record["outcome"] == "won" if record.get("outcome") is not None else None for record in records]
+            measured.append(phase_measures(pressed, won, chances_per_game(cell, samples)))
+        incomplete = len(replicates) - len(complete)
+        phase_table(name + (f", {incomplete} incomplete runs left out" if incomplete else ""), measured, ucb1)
+
+
+def arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", type=Path, required=True, help="the testbed sample config of the runs (the games and epoch_games)")
     parser.add_argument("--results", type=Path, required=True, help="its --out folder")
     parser.add_argument("--bar-stationary", type=float, default=0.77)
     parser.add_argument("--bar-switch", type=float, default=0.68)
-    args = parser.parse_args()
+    parser.set_defaults(run=run)
+
+
+def run(args: argparse.Namespace) -> None:
 
     config = json.loads(args.config.read_text())
     cells = {cell.name: cell for cell in read_cells(config)}
@@ -222,33 +260,3 @@ def main() -> None:
         by_u = ", ".join(f"{key} {share(v)[0]:.2f} (n {len(v)})" for key, v in sorted(pooled_u.items()))
         print(f"   non-greedy presses: {explore or '-'}" + (f"; by the number: {by_u}" if by_u else ""))
     phased_tables(cells, runs, int(config.get("samples", 0)))
-
-
-def phased_tables(cells: dict[str, Cell], runs: dict[str, dict[int, list[dict[str, Any]]]], samples: int) -> None:
-    # with more than one phase: the references per state on the replicates played, then each cell, complete runs only
-    shown: set[str] = set()
-    for name in sorted(runs):
-        cell, replicates = cells[name], runs[name]
-        complete = {r: records for r, records in replicates.items() if len(records) == samples}
-        if not complete or len(phases(chances_per_game(cell, samples))) < 2:
-            continue
-        legal = next(iter(complete.values()))[0]["legal"]
-        order = sorted(complete)
-        ucb1 = [reference_run(cell, "ucb1", None, r, samples, len(legal)) for r in order]
-        if cell.state not in shown:
-            shown.add(cell.state)
-            print(f"\n== {cell.state}: phases {phases(chances_per_game(cell, samples))} (first game, last game, best button)")
-            for label, policy, window in REFERENCES:
-                phase_table(label, [reference_run(cell, policy, window, r, samples, len(legal)) for r in order], None)
-        measured = []
-        for r in order:
-            records = complete[r]
-            pressed = [legal.index(record["action"]) if record["action"] is not None else None for record in records]
-            won = [record["outcome"] == "won" if record.get("outcome") is not None else None for record in records]
-            measured.append(phase_measures(pressed, won, chances_per_game(cell, samples)))
-        incomplete = len(replicates) - len(complete)
-        phase_table(name + (f", {incomplete} incomplete runs left out" if incomplete else ""), measured, ucb1)
-
-
-if __name__ == "__main__":
-    main()

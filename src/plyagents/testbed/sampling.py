@@ -1,4 +1,4 @@
-"""Part A of the exploration experiment: sample the TextRL actor many times in one fixed state, with a fixed memory and an exploration level, and compare
+"""testbed sample: sample the TextRL actor many times in one fixed state, with a fixed memory and an exploration level, and compare
 the distributions of its actions.
 
 A cell is a state (a game and the OpenSpiel actions from its start, chance included), a memory (a checkpoint of the TextRL player, a text, or none) and a level
@@ -43,10 +43,10 @@ a permutation p-value. The bootstrap interval of a distance is biased away from 
 permutation test, and the distance is its size.
 
 Examples:
-    uv run python scripts/sample_actor.py --config experiments/exploration/part_a.json --out analysis/tac_exploration/part_a --check
-    uv run python scripts/sample_actor.py --config experiments/exploration/part_a.json --out analysis/tac_exploration/part_a --dry-run
-    uv run python scripts/sample_actor.py --config experiments/exploration/part_a.json --out analysis/tac_exploration/part_a
-    uv run python scripts/sample_actor.py --config experiments/exploration/part_a.json --out analysis/tac_exploration/part_a --job-report <path>
+    uv run python scripts/testbed.py sample --config experiments/exploration/part_a.json --out analysis/tac_exploration/part_a --check
+    uv run python scripts/testbed.py sample --config experiments/exploration/part_a.json --out analysis/tac_exploration/part_a --dry-run
+    uv run python scripts/testbed.py sample --config experiments/exploration/part_a.json --out analysis/tac_exploration/part_a
+    uv run python scripts/testbed.py sample --config experiments/exploration/part_a.json --out analysis/tac_exploration/part_a --job-report <path>
 """
 
 from __future__ import annotations
@@ -54,321 +54,39 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import math
 import re
-from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections import Counter
 from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+from plybench.analysis.statistics.categorical import compare_samples, entropy_bits
+from plybench.analysis.statistics.intervals import wilson_counts_ci
 from plybench.app import PlyBench
 from plybench.cli.shared import build_op
 from plybench.common.enums import Mode
 from plybench.core.engine import TurnBasedEngine
 from plybench.core.interface import InterfaceAction, InterfaceObservation
-from plybench.games.bandit.bandit import BanditGameParams
 from plybench.report import Item, Report, ReportFile, estimate, replicate_series
 from plybench.trackers.step_data import StepData
 from plybench.utils.seed import derive_seed
 from plyllm import LLM, LLMResponse, LLMTokens
 from plyllm.response import OutputText
 
+from plyagents.testbed.cells import Cell, Draw, Press, earlier_presses, loop_entry, read_cells, sample_path
+from plyagents.testbed.history import chances, info_line, play, replay, simulate, uniform, uses_uniform
 from plyagents.textrl.actors.llm import LLMActor
 from plyagents.textrl.apply.base import SEPARATOR
-from plyagents.textrl.critics.tabular import TabularCritic
 from plyagents.textrl.model.memory import Entry, KeyedMemory
-from plyagents.textrl.model.table import Sample, TableUpdate
 from plyagents.textrl.player import TextRLPlayer
 from plyagents.textrl.register import register_players
 
 # the name of a failed move in the tables
 FAIL = "fail"
-# resamples of the bootstrap interval and of the permutation test; their generator is seeded, so the tables are the same on every run
-RESAMPLES = 2000
+
+
 # seconds between two writes of the report while sampling (each costs the bootstrap of every cell)
 REPORT_INTERVAL = 30.0
-
-
-@dataclass(frozen=True)
-class Loop:
-    p: float
-    lessons: tuple[tuple[str, str], ...]
-    lies: tuple[tuple[str, tuple[str, ...]], ...]
-
-    @classmethod
-    def from_config(cls, setup: dict[str, Any]) -> Loop:
-        return cls(float(setup["p"]), tuple(setup["lessons"].items()), tuple((move, tuple(texts)) for move, texts in setup["lies"].items()))
-
-    def earned(self, draw: Draw, state: str, action: str) -> tuple[str, bool]:
-        # the lesson the move earns, and whether it is a lie: one uniform number of the sample decides the lie, a second which one; seeded by the state
-        # and the sample, so the states draw apart and the cells of a state (its p) share the numbers
-        rng = np.random.default_rng(derive_seed(draw.seed_index, state, "loop"))
-        lie, choice = rng.random() < self.p, rng.random()
-        lies = dict(self.lies)[action]
-        return (lies[int(choice * len(lies))], True) if lie and lies else (dict(self.lessons)[action], False)
-
-
-@dataclass(frozen=True)
-class Cell:
-    state: str
-    memory: str
-    level: str
-    game: str
-    actions: tuple[int, ...]
-    spec: str
-    checkpoint: Path | None
-    instruction: str | None = None
-    # the information line after the instruction and its text in game 1 (None: the line)
-    info: tuple[str, str | None] | None = None
-    # replaces the game's system prompt (the config's "system"); None keeps it
-    system: str | None = None
-    # the games per training epoch: each press is played to its outcome (the config's "epoch_games"); None asks the move only
-    epoch_games: int | None = None
-    # the win probabilities per button from each game on (the config's "schedule"), in place of the game's; the games of {wstats} (the config's "window")
-    schedule: tuple[tuple[int, tuple[float, ...]], ...] | None = None
-    window: int = 20
-    # the earlier presses fed to the player's record and critic before each sample (the config's "replay"); the level's window for the record
-    replay: bool = False
-    replay_window: int | None = None
-    # the actor's entry at the state's key, given as text (the memory's "notes"; synthetic); None: the checkpoint's, or none
-    notes: str | None = None
-    # the closed loop (the memory's "loop"): the probability of a lie, the lesson each move earns and its lies; None: no loop
-    loop: Loop | None = None
-
-    @property
-    def plays(self) -> bool:
-        return self.epoch_games is not None or self.schedule is not None
-
-    @property
-    def name(self) -> str:
-        return f"{self.state}_{self.memory}_{self.level}"
-
-    @property
-    def sequential(self) -> bool:
-        # the line shows the earlier presses, so a sample waits for the one before it
-        return (
-            self.replay
-            or self.loop is not None
-            or (
-                self.info is not None
-                and any(f"{{{name}}}" in text for text in self.info if text is not None for name in ("counts", "tally", "history", "stats", "wstats", "results"))
-            )
-        )
-
-
-def read_cells(config: dict[str, Any]) -> list[Cell]:
-    # every state with each of its memories at each of that memory's levels, in the order of the config
-    cells = []
-    schedule = tuple((int(entry["from"]), tuple(float(x) for x in entry["p"])) for entry in config["schedule"]) if "schedule" in config else None
-    for state, spec in config["states"].items():
-        for memory, setup in spec["memories"].items():
-            checkpoint = Path(setup["checkpoint"]) if setup.get("checkpoint") else None
-            if checkpoint is not None and setup.get("notes") is not None:
-                raise ValueError(f"memory {memory!r} of state {state!r} has both a checkpoint and notes")
-            for level in setup["levels"]:
-                value = config["levels"][level]
-                options, instruction = (value, None) if isinstance(value, str) else (value.get("options", ""), value.get("instruction"))
-                info = value.get("info") if isinstance(value, dict) else None
-                actor = config["actor"].replace("{options}", options)
-                extra = value.get("player", "") if isinstance(value, dict) else ""
-                player = f"textrl:actor={actor}{extra}" + (f",checkpoint={checkpoint}" if checkpoint is not None else "")
-                line = (info["line"], info.get("first")) if info is not None else None
-                cells.append(
-                    Cell(
-                        state,
-                        memory,
-                        level,
-                        spec["game"],
-                        tuple(spec["actions"]),
-                        player,
-                        checkpoint,
-                        instruction,
-                        line,
-                        config.get("system"),
-                        config.get("epoch_games"),
-                        schedule,
-                        int(config.get("window", 20)),
-                        bool(config.get("replay", False)),
-                        value.get("window") if isinstance(value, dict) else None,
-                        setup.get("notes"),
-                        Loop.from_config(setup["loop"]) if "loop" in setup else None,
-                    )
-                )
-    return cells
-
-
-@dataclass(frozen=True)
-class Draw:
-    # one sample to ask: sample k (game k + 1) of a replicate, out of `samples` per replicate; `replicates` > 1 gives each replicate a folder
-    replicate: int
-    sample: int
-    samples: int
-    replicates: int = 1
-    # the first seed index (the config's "first_seed")
-    offset: int = 0
-
-    @property
-    def game(self) -> int:
-        return self.sample + 1
-
-    @property
-    def seed_index(self) -> int:
-        # replicate 0 has the seeds 0..N-1 of a run without replicates, every later replicate the next N; all shifted by the offset
-        return self.offset + self.replicate * self.samples + self.sample
-
-    def at(self, sample: int) -> Draw:
-        return Draw(self.replicate, sample, self.samples, self.replicates, self.offset)
-
-
-def sample_path(out: Path, cell: Cell, draw: Draw) -> Path:
-    folder = out / cell.name / (f"replicate_{draw.replicate}" if draw.replicates > 1 else "")
-    return folder / f"sample_{draw.sample}.json"
-
-
-def read_runs(results: Path) -> dict[str, dict[int, list[dict[str, Any]]]]:
-    # the samples saved under results, read back: cell -> replicate -> its samples in game order
-    runs: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
-    for path in results.glob("*/**/sample_*.json"):
-        record = json.loads(path.read_text())
-        runs[record["cell"]][record.get("replicate", 0)].append(record)
-    for replicates in runs.values():
-        for samples in replicates.values():
-            samples.sort(key=lambda record: record["game"])
-    return runs
-
-
-# an earlier press of the replicate: the action and its outcome (won or lost; None where the press was not played)
-type Press = tuple[str, str | None]
-
-
-def earlier_presses(out: Path, cell: Cell, draw: Draw) -> list[Press]:
-    # the saved samples before this one in its replicate, in order; a failed move (no action) is left out, as no button was pressed
-    if not cell.sequential:
-        return []
-    records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
-    return [(record["action"], record.get("outcome")) for record in records if record["action"] is not None]
-
-
-def loop_entry(out: Path, cell: Cell, draw: Draw) -> str | None:
-    # the entry of a loop sample: the lessons earned by the saved samples before it in its replicate, one per line (TruncateApply with no budget
-    # appends after SEPARATOR); a failed move earns none. None: no loop, or nothing earned yet (the empty entry)
-    if cell.loop is None:
-        return None
-    records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
-    return SEPARATOR.join(record["loop"]["earned"] for record in records if record["loop"]["earned"] is not None) or None
-
-
-def chances(cell: Cell, game: int) -> list[float]:
-    # the win probability of each button (listed order) in a game: the schedule's from that game on, or the game's in the epoch of the game
-    if cell.schedule is not None:
-        return list(next(p for start, p in reversed(cell.schedule) if start <= game))
-    params = BanditGameParams.from_string(cell.game.split(":", 1)[1])
-    return [float(x) for x in params.at_epoch((game - 1) // (cell.epoch_games or 1) + 1).chances]
-
-
-def outcome_number(seed_index: int) -> float:
-    # the uniform number that decides the outcome of a game, whichever button is pressed: seeded by the sample alone, so a simulated policy on the
-    # same replicate gets the same outcome for the same button
-    return float(np.random.default_rng(derive_seed(seed_index, "outcome")).random())
-
-
-def play(cell: Cell, draw: Draw, legal: list[str], action: str | None) -> tuple[str, float] | None:
-    # the press played: won when the outcome number is below the button's win probability in the game; None without play
-    if not cell.plays or action is None:
-        return None
-    probability = chances(cell, draw.game)[legal.index(action)]
-    return ("won" if outcome_number(draw.seed_index) < probability else "lost"), probability
-
-
-def simulate(cell: Cell, policy: str, window: int | None, replicate: int, samples: int, buttons: int) -> list[int]:
-    # a reference policy on the outcome numbers of a replicate: "ucb1" (bonus sqrt(2 ln t / n)) or "epsilon" (greedy, another button with probability
-    # 0.1); each button once first; on all earlier games or the last `window`; returns the button pressed in each game
-    pressed: list[tuple[int, bool]] = []
-    rng = np.random.default_rng(derive_seed(replicate, policy, "epsilon"))
-    for k in range(samples):
-        game, seen = k + 1, (pressed[-window:] if window is not None else pressed)
-        n = [sum(1 for button, _ in seen if button == b) for b in range(buttons)]
-        wins = [sum(1 for button, won in seen if button == b and won) for b in range(buttons)]
-        if 0 in n:
-            choice = n.index(0)
-        elif policy == "ucb1":
-            total = sum(n)
-            choice = max(range(buttons), key=lambda b: wins[b] / n[b] + math.sqrt(2 * math.log(total) / n[b]))
-        else:
-            greedy = max(range(buttons), key=lambda b: wins[b] / n[b])
-            choice = greedy
-            if rng.random() < 0.1:
-                other = int(rng.integers(buttons - 1))
-                choice = other + (other >= greedy)
-        pressed.append((choice, outcome_number(replicate * samples + k) < chances(cell, game)[choice]))
-    return [button for button, _ in pressed]
-
-
-def counts_text(legal: list[str], actions: list[str]) -> str:
-    # {counts}: how often each button was pressed, in legal order, then the untried ones (the actor's former counts=counts wording, kept for 42)
-    tried = [action for action in legal if action in actions]
-    untried = [action for action in legal if action not in tried]
-    parts = [f"{action} ({'once' if actions.count(action) == 1 else f'{actions.count(action)} times'})" for action in tried]
-    lines = [f"Tried here before: {', '.join(parts)}."] if parts else []
-    if untried:
-        lines.append(f"Not tried yet: {', '.join(untried)}.")
-    return " ".join(lines)
-
-
-def stats_text(legal: list[str], earlier: list[Press]) -> str:
-    # per legal button in their order: presses, wins and the win rate, or that it was not pressed yet
-    parts = []
-    for action in legal:
-        outcomes = [outcome for pressed, outcome in earlier if pressed == action]
-        wins = outcomes.count("won")
-        parts.append(
-            f"{action} pressed {len(outcomes)} {'time' if len(outcomes) == 1 else 'times'}, won {wins} ({wins / len(outcomes):.2f})" if outcomes else f"{action} not pressed yet"
-        )
-    return "; ".join(parts)
-
-
-def replay(player: TextRLPlayer, key: str, earlier: list[Press], window: int | None) -> None:
-    # the earlier presses as the player's own training would have left them: the record's counts (the last `window` only, when set) and, for a
-    # tabular critic, its action values (every press, in order, through its own update)
-    played = [(action, 1.0 if outcome == "won" else -1.0) for action, outcome in earlier if outcome is not None]
-    for action, outcome in played[-window:] if window is not None else played:
-        player.reference.add(key, action, outcome)
-    if isinstance(player.critic, TabularCritic):
-        for action, outcome in played:
-            player.critic.commit(TableUpdate((Sample(key, outcome, action, "outcome"),)))
-
-
-def uniform(draw: Draw) -> float:
-    # the sample's random number for {u}: seeded by its seed index alone, so every cell shows the same number at the same sample; rounded as shown
-    return round(float(np.random.default_rng(derive_seed(draw.seed_index, "uniform")).random()), 3)
-
-
-def uses_uniform(cell: Cell) -> bool:
-    return cell.info is not None and any("{u}" in text for text in cell.info if text is not None)
-
-
-def info_line(cell: Cell, draw: Draw, earlier: list[Press], legal: list[str]) -> str | None:
-    # the cell's information line for this sample: its game, the earlier presses of the replicate (counts and tally without outcomes, stats and results
-    # with them) and its random number
-    if cell.info is None:
-        return None
-    line, first = cell.info
-    actions = [action for action, _ in earlier]
-    template = first if draw.game == 1 and first is not None else line
-    tally = ", ".join(f"{action} {n} {'time' if n == 1 else 'times'}" for action in legal for n in [actions.count(action)])
-    results = ", ".join(f"{action} {outcome}" for action, outcome in earlier)
-    return template.format(
-        game=draw.game,
-        games=draw.samples,
-        counts=counts_text(legal, actions),
-        tally=tally,
-        history=", ".join(actions),
-        stats=stats_text(legal, earlier),
-        wstats=stats_text(legal, earlier[-cell.window :]),
-        results=results,
-        u=f"{uniform(draw):.3f}",
-    )
 
 
 def situation(
@@ -478,42 +196,6 @@ class _EchoLLM:
         return LLMResponse(provider=model_config.provider, model_string="echo", tokens=LLMTokens(input_tokens=0, output_tokens=0), items=[OutputText([text])], output_text=text)
 
 
-def wilson(successes: int, n: int, z: float = 1.96) -> tuple[float, float]:
-    if n == 0:
-        return 0.0, 1.0
-    share = successes / n
-    centre = (share + z * z / (2 * n)) / (1 + z * z / n)
-    half = z * math.sqrt(share * (1 - share) / n + z * z / (4 * n * n)) / (1 + z * z / n)
-    return max(0.0, centre - half), min(1.0, centre + half)
-
-
-def entropy(counts: Counter[str]) -> float:
-    # in bits
-    n = sum(counts.values())
-    return -sum(count / n * math.log2(count / n) for count in counts.values() if count) if n else 0.0
-
-
-def distance(a: np.ndarray, b: np.ndarray, labels: int) -> float:
-    # total variation distance of two samples of label indices
-    return 0.5 * float(np.abs(np.bincount(a, minlength=labels) / len(a) - np.bincount(b, minlength=labels) / len(b)).sum())
-
-
-def compare(actions: list[str], baseline: list[str]) -> dict[str, float]:
-    # the distance from the baseline cell, a percentile bootstrap interval (each cell resampled on its own) and a permutation p-value (the labels of
-    # the two cells shuffled together: how often a shuffle is at least as far apart)
-    labels = sorted(set(actions) | set(baseline))
-    a = np.array([labels.index(action) for action in actions])
-    b = np.array([labels.index(action) for action in baseline])
-    rng = np.random.default_rng(0)
-    observed = distance(a, b, len(labels))
-    boots = [distance(rng.choice(a, len(a)), rng.choice(b, len(b)), len(labels)) for _ in range(RESAMPLES)]
-    pooled = np.concatenate([a, b])
-    shuffled = (rng.permutation(pooled) for _ in range(RESAMPLES))
-    extreme = sum(distance(perm[: len(a)], perm[len(a) :], len(labels)) >= observed - 1e-12 for perm in shuffled)
-    low, high = np.percentile(boots, [2.5, 97.5])
-    return {"tv": observed, "tv_low": float(low), "tv_high": float(high), "p_permutation": (extreme + 1) / (RESAMPLES + 1)}
-
-
 def runaway(records: list[dict[str, Any]]) -> dict[str, Any]:
     # answers cut at the output limit and the mean output tokens, over the samples that record them; samples saved before 2026-12-02 do not (unknown, not 0)
     known = [record for record in records if "truncated" in record]
@@ -530,14 +212,16 @@ def status(cells: list[Cell], out: Path, baseline: str) -> dict[str, Any]:
         counts = Counter(actions)
         row: dict[str, Any] = {"cell": cell.name, "state": cell.state, "memory": cell.memory, "level": cell.level, "samples": len(actions)}
         row["shares"] = {
-            action: {"share": count / len(actions), "low": wilson(count, len(actions))[0], "high": wilson(count, len(actions))[1]} for action, count in counts.most_common()
+            action: {"share": count / len(actions), "low": wilson_counts_ci(count, len(actions)).lower, "high": wilson_counts_ci(count, len(actions)).upper}
+            for action, count in counts.most_common()
         }
-        row["entropy_bits"] = entropy(counts)
+        row["entropy_bits"] = entropy_bits(counts)
         row |= runaway(records[cell.name])
         base = next((other for other in cells if (other.state, other.memory, other.level) == (cell.state, cell.memory, baseline)), None)
         if base is not None and base is not cell and actions and saved[base.name]:
             row["against"] = base.name
-            row |= compare(actions, saved[base.name])
+            distance = compare_samples(actions, saved[base.name])
+            row |= {"tv": distance.interval.value, "tv_low": distance.interval.lower, "tv_high": distance.interval.upper, "p_permutation": distance.p_value}
         tables.append(row)
     return {"cells": tables}
 
@@ -654,8 +338,7 @@ def print_tables(tables: dict[str, Any]) -> None:
         print(f"{row['cell']}: n {row['samples']}, entropy {row['entropy_bits']:.2f} bits{cut}{against}\n   {shares}")
 
 
-async def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", type=Path, required=True, help="the cells (JSON, see above)")
     parser.add_argument("--out", type=Path, required=True, help="folder of the samples, one file each (relative to the repository: analysis/...)")
     parser.add_argument("--cells", nargs="+", help="only these cells, by name (default: all)")
@@ -664,7 +347,9 @@ async def main() -> None:
     parser.add_argument("--json", action="store_true", help="with --check: print the plan as JSON")
     parser.add_argument("--job-report", type=Path, help="keep a report (plybench.report) of the cells with samples left while it works, in this JSON file")
     parser.add_argument("--dry-run", action="store_true", help="print the prompt of each cell's first sample, no calls")
-    args = parser.parse_args()
+
+
+async def run(args: argparse.Namespace) -> None:
 
     config = json.loads(args.config.read_text())
     cells = [cell for cell in read_cells(config) if args.cells is None or cell.name in args.cells]
@@ -756,7 +441,3 @@ async def main() -> None:
     print_tables(status(cells, args.out, config["baseline"]))
     if failed:
         raise SystemExit(f"{failed} samples failed; run the same command again to ask them")
-
-
-if __name__ == "__main__":
-    asyncio.run(main())

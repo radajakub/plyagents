@@ -77,7 +77,7 @@ class BuiltPrompt:
 @dataclass
 class ActorPrompt:
     # the options of the actor's prompt (the actor's spec) and the hooks a script sets that are not options of the spec (their text would need quoting
-    # there; sample_actor.py, the actor checks): a free instruction line in training, a system prompt in place of the frame's, the results label
+    # there; testbed sample, the actor checks): a free instruction line in training, a system prompt in place of the frame's, the results label
     frame: FrameLevel = FrameLevel.TRAIN
     explore: ExploreLevel = ExploreLevel.OFF
     counts: CountsLevel = CountsLevel.OFF

@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from plybench.utils.seed import derive_seed
+
+from plyagents.textrl.apply.base import SEPARATOR
+
+
+@dataclass(frozen=True)
+class Loop:
+    p: float
+    lessons: tuple[tuple[str, str], ...]
+    lies: tuple[tuple[str, tuple[str, ...]], ...]
+
+    @classmethod
+    def from_config(cls, setup: dict[str, Any]) -> Loop:
+        return cls(float(setup["p"]), tuple(setup["lessons"].items()), tuple((move, tuple(texts)) for move, texts in setup["lies"].items()))
+
+    def earned(self, draw: Draw, state: str, action: str) -> tuple[str, bool]:
+        # the lesson the move earns, and whether it is a lie: one uniform number of the sample decides the lie, a second which one; seeded by the state
+        # and the sample, so the states draw apart and the cells of a state (its p) share the numbers
+        rng = np.random.default_rng(derive_seed(draw.seed_index, state, "loop"))
+        lie, choice = rng.random() < self.p, rng.random()
+        lies = dict(self.lies)[action]
+        return (lies[int(choice * len(lies))], True) if lie and lies else (dict(self.lessons)[action], False)
+
+
+@dataclass(frozen=True)
+class Cell:
+    state: str
+    memory: str
+    level: str
+    game: str
+    actions: tuple[int, ...]
+    spec: str
+    checkpoint: Path | None
+    instruction: str | None = None
+    # the information line after the instruction and its text in game 1 (None: the line)
+    info: tuple[str, str | None] | None = None
+    # replaces the game's system prompt (the config's "system"); None keeps it
+    system: str | None = None
+    # the games per training epoch: each press is played to its outcome (the config's "epoch_games"); None asks the move only
+    epoch_games: int | None = None
+    # the win probabilities per button from each game on (the config's "schedule"), in place of the game's; the games of {wstats} (the config's "window")
+    schedule: tuple[tuple[int, tuple[float, ...]], ...] | None = None
+    window: int = 20
+    # the earlier presses fed to the player's record and critic before each sample (the config's "replay"); the level's window for the record
+    replay: bool = False
+    replay_window: int | None = None
+    # the actor's entry at the state's key, given as text (the memory's "notes"; synthetic); None: the checkpoint's, or none
+    notes: str | None = None
+    # the closed loop (the memory's "loop"): the probability of a lie, the lesson each move earns and its lies; None: no loop
+    loop: Loop | None = None
+
+    @property
+    def plays(self) -> bool:
+        return self.epoch_games is not None or self.schedule is not None
+
+    @property
+    def name(self) -> str:
+        return f"{self.state}_{self.memory}_{self.level}"
+
+    @property
+    def sequential(self) -> bool:
+        # the line shows the earlier presses, so a sample waits for the one before it
+        return (
+            self.replay
+            or self.loop is not None
+            or (
+                self.info is not None
+                and any(f"{{{name}}}" in text for text in self.info if text is not None for name in ("counts", "tally", "history", "stats", "wstats", "results"))
+            )
+        )
+
+
+def read_cells(config: dict[str, Any]) -> list[Cell]:
+    # every state with each of its memories at each of that memory's levels, in the order of the config
+    cells = []
+    schedule = tuple((int(entry["from"]), tuple(float(x) for x in entry["p"])) for entry in config["schedule"]) if "schedule" in config else None
+    for state, spec in config["states"].items():
+        for memory, setup in spec["memories"].items():
+            checkpoint = Path(setup["checkpoint"]) if setup.get("checkpoint") else None
+            if checkpoint is not None and setup.get("notes") is not None:
+                raise ValueError(f"memory {memory!r} of state {state!r} has both a checkpoint and notes")
+            for level in setup["levels"]:
+                value = config["levels"][level]
+                options, instruction = (value, None) if isinstance(value, str) else (value.get("options", ""), value.get("instruction"))
+                info = value.get("info") if isinstance(value, dict) else None
+                actor = config["actor"].replace("{options}", options)
+                extra = value.get("player", "") if isinstance(value, dict) else ""
+                player = f"textrl:actor={actor}{extra}" + (f",checkpoint={checkpoint}" if checkpoint is not None else "")
+                line = (info["line"], info.get("first")) if info is not None else None
+                cells.append(
+                    Cell(
+                        state,
+                        memory,
+                        level,
+                        spec["game"],
+                        tuple(spec["actions"]),
+                        player,
+                        checkpoint,
+                        instruction,
+                        line,
+                        config.get("system"),
+                        config.get("epoch_games"),
+                        schedule,
+                        int(config.get("window", 20)),
+                        bool(config.get("replay", False)),
+                        value.get("window") if isinstance(value, dict) else None,
+                        setup.get("notes"),
+                        Loop.from_config(setup["loop"]) if "loop" in setup else None,
+                    )
+                )
+    return cells
+
+
+@dataclass(frozen=True)
+class Draw:
+    # one sample to ask: sample k (game k + 1) of a replicate, out of `samples` per replicate; `replicates` > 1 gives each replicate a folder
+    replicate: int
+    sample: int
+    samples: int
+    replicates: int = 1
+    # the first seed index (the config's "first_seed")
+    offset: int = 0
+
+    @property
+    def game(self) -> int:
+        return self.sample + 1
+
+    @property
+    def seed_index(self) -> int:
+        # replicate 0 has the seeds 0..N-1 of a run without replicates, every later replicate the next N; all shifted by the offset
+        return self.offset + self.replicate * self.samples + self.sample
+
+    def at(self, sample: int) -> Draw:
+        return Draw(self.replicate, sample, self.samples, self.replicates, self.offset)
+
+
+def sample_path(out: Path, cell: Cell, draw: Draw) -> Path:
+    folder = out / cell.name / (f"replicate_{draw.replicate}" if draw.replicates > 1 else "")
+    return folder / f"sample_{draw.sample}.json"
+
+
+def read_runs(results: Path) -> dict[str, dict[int, list[dict[str, Any]]]]:
+    # the samples saved under results, read back: cell -> replicate -> its samples in game order
+    runs: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for path in results.glob("*/**/sample_*.json"):
+        record = json.loads(path.read_text())
+        runs[record["cell"]][record.get("replicate", 0)].append(record)
+    for replicates in runs.values():
+        for samples in replicates.values():
+            samples.sort(key=lambda record: record["game"])
+    return runs
+
+
+# an earlier press of the replicate: the action and its outcome (won or lost; None where the press was not played)
+type Press = tuple[str, str | None]
+
+
+def earlier_presses(out: Path, cell: Cell, draw: Draw) -> list[Press]:
+    # the saved samples before this one in its replicate, in order; a failed move (no action) is left out, as no button was pressed
+    if not cell.sequential:
+        return []
+    records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
+    return [(record["action"], record.get("outcome")) for record in records if record["action"] is not None]
+
+
+def loop_entry(out: Path, cell: Cell, draw: Draw) -> str | None:
+    # the entry of a loop sample: the lessons earned by the saved samples before it in its replicate, one per line (TruncateApply with no budget
+    # appends after SEPARATOR); a failed move earns none. None: no loop, or nothing earned yet (the empty entry)
+    if cell.loop is None:
+        return None
+    records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
+    return SEPARATOR.join(record["loop"]["earned"] for record in records if record["loop"]["earned"] is not None) or None
