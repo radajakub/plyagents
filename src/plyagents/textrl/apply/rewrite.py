@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from plyagents.textrl.apply.base import Apply, Shortened, changed
-from plyagents.textrl.apply.compress import PURPOSE
+from plyagents.textrl.apply.compress import COUNTS, PURPOSE
 from plyagents.textrl.configs.components import ComponentParams
 from plyagents.textrl.configs.model import ModelSpec
 from plyagents.textrl.enums import ApplyPrompt
@@ -13,13 +13,22 @@ from plyagents.textrl.utils.calls import Calls
 from plyagents.textrl.utils.options import read_options
 
 SYSTEM = "You keep the notes an agent has about one situation in a game, and rewrite them with new lessons. Answer with the new notes only."
-# prompt=purpose (mem-6c): the same text about the notes as compress's, between the role and the answer format
+# prompt=purpose and prompt=counts (mem-6c): the same text about the notes as compress's, between the role and the answer format
 SYSTEMS = {
     ApplyPrompt.PLAIN: SYSTEM,
     ApplyPrompt.PURPOSE: f"You keep the notes an agent has about one situation in a game, and rewrite them with new lessons. {PURPOSE} Answer with the new notes only.",
+    ApplyPrompt.COUNTS: f"You keep the notes an agent has about one situation in a game, and rewrite them with new lessons. {PURPOSE} {COUNTS} Answer with the new notes only.",
 }
 # no hint on the form of the notes (counts, rules, how to merge): the model finds its own representation within the budget (decided 2026-11-18)
 PROMPT = """Rewrite these notes so that they take in the new {lessons_word}. Change about {percent}% of the notes and keep the rest as it is{limit}.
+
+Notes:
+{notes}
+
+New {lessons_word}:
+{lessons}"""
+# with prompt=purpose or counts: without "take in" and without the step (tuning version 4, mem-6c), so that the two prompts differ only in the method
+NEUTRAL = """Rewrite these notes with the new {lessons_word}{limit}.
 
 Notes:
 {notes}
@@ -50,6 +59,7 @@ class RewriteApply(Apply):
         self.model = model
         self.prompt = prompt
         self.system = SYSTEMS[prompt]
+        self.template = PROMPT if prompt is ApplyPrompt.PLAIN else NEUTRAL
 
     async def shorten(self, old: str, keep: int, calls: Calls, role: str, about: dict[str, Any] | None = None) -> Shortened:
         # not used: merge rewrites the entry in one call
@@ -62,7 +72,7 @@ class RewriteApply(Apply):
         if not old and len(parts) == 1:
             new, call = parts[0], None
         else:
-            prompt = PROMPT.format(
+            prompt = self.template.format(
                 lessons_word="lessons" if len(parts) > 1 else "lesson",
                 percent=round(100 * alpha),
                 limit=f", in at most {budget} characters" if budget is not None else "",
@@ -76,6 +86,11 @@ class RewriteApply(Apply):
         return MemoryWrite(key, old, lesson, alpha, "", new, over, steps, writes_before, budget, None, call, False, over, parts, changed(old, new))
 
     def describe(self) -> str:
-        return f"rewrite: {self.model.to_string()} rewrites the entry with the lessons, told to change about alpha of it (the realised step is recorded)" + (
-            "; told what the notes are for" if self.prompt is ApplyPrompt.PURPOSE else ""
+        return (
+            f"rewrite: {self.model.to_string()} rewrites the entry with the lessons, told to change about alpha of it (the realised step is recorded)"
+            + {
+                ApplyPrompt.PLAIN: "",
+                ApplyPrompt.PURPOSE: "; told what the notes are for, not the step",
+                ApplyPrompt.COUNTS: "; told what the notes are for and to count, not the step",
+            }[self.prompt]
         )

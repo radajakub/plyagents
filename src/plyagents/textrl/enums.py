@@ -51,10 +51,11 @@ class ReduceType(ExtendedEnum):
 
 
 class ApplyPrompt(ExtendedEnum):
-    # what an LLM Apply's system message says about the notes: nothing (plain), or what they are and what they are for, with no rule on how to
-    # shorten or combine them (purpose, mem-6c); a new wording is a new value
+    # what an LLM Apply's system message says about the notes: nothing (plain); what they are and what they are for, with no rule on how to shorten
+    # or combine them (purpose, mem-6c); or that and an explicit method, a count per move (counts, the mem-6c ablation); a new wording is a new value
     PLAIN = "plain"
     PURPOSE = "purpose"
+    COUNTS = "counts"
 
 
 class ExploreLevel(ExtendedEnum):

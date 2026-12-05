@@ -189,20 +189,31 @@ def test_no_apply_hints_at_the_form_of_the_notes(stub_calls):
 
 
 def test_the_purpose_prompt_tells_both_llm_applies_what_the_notes_are_for_and_names_no_method(stub_calls, services):
-    # prompt=purpose (mem-6c) changes only the system message: what the notes are and what they are for; plain, the default, is the old message
+    # prompt=purpose (mem-6c): what the notes are and what they are for, in the system message; plain, the default, is the old message. counts adds
+    # the method and nothing else; rewrite with either drops the step from its user message
     for kind, apply_type in (("compress", CompressApply), ("rewrite", RewriteApply)):
         config = APPLIES.config(f"{kind}[model=metacentrum:gpt-oss-120b,prompt=purpose]")
         assert config.to_string() == f"{kind}[model=metacentrum:gpt-oss-120b,prompt=purpose]"
         assert APPLIES.config(f"{kind}[model=metacentrum:gpt-oss-120b,prompt=plain]").to_string() == f"{kind}[model=metacentrum:gpt-oss-120b]"
         assert isinstance(APPLIES.build(config, services), apply_type)
-    systems = {}
-    for name, prompt in (("plain", ApplyPrompt.PLAIN), ("purpose", ApplyPrompt.PURPOSE)):
+    systems, users = {}, {}
+    for name, prompt in (("plain", ApplyPrompt.PLAIN), ("purpose", ApplyPrompt.PURPOSE), ("counts", ApplyPrompt.COUNTS)):
         calls, _, shortened = stub_calls(["kept"])
         _write(CompressApply(MODEL, prompt=prompt), KeyedMemory({"z": Entry("x" * 40)}), [("z", "one")], calls)
         calls, _, rewritten = stub_calls(["new notes"])
         _write(RewriteApply(MODEL, prompt), KeyedMemory({"z": Entry("old")}), [("z", "one")], calls)
         systems[name] = (shortened[0].system_message, rewritten[0].system_message)
+        users[name] = rewritten[0].prompt_message
     assert systems["plain"] == (COMPRESS_SYSTEM, REWRITE_SYSTEM)
+    assert "Change about 50% of the notes" in users["plain"] and "take in" in users["plain"]
+    assert users["purpose"] == users["counts"] and "Change about" not in users["purpose"] and "take in" not in users["purpose"] and "Notes:\nold" in users["purpose"]
+    for purpose, counts in zip(systems["purpose"], systems["counts"], strict=True):
+        assert (
+            counts.replace(
+                " For each move the lessons name, keep how many lessons recommended it and how many warned against it, and update these numbers with every new lesson.", ""
+            )
+            == purpose
+        )
     for system in systems["purpose"]:
         assert "one lesson per game" in system and "Keep what will help the agent choose its move." in system
         assert not any(word in system.lower() for word in ("count", "how many", "often", "majority", "repeat", "merge", "conflict", "newest", "latest", "wrong"))

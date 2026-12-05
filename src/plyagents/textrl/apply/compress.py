@@ -20,9 +20,12 @@ PURPOSE = (
     "The notes are lessons the agent wrote after games in which it was in this situation, one lesson per game. The agent reads the notes before it"
     " chooses its move in this situation, to play better than in the earlier games. Keep what will help the agent choose its move."
 )
+# prompt=counts (the mem-6c ablation, Jakub 2026-12-05): the purpose and an explicit method, to see whether the model keeps the statistics when told how
+COUNTS = "For each move the lessons name, keep how many lessons recommended it and how many warned against it, and update these numbers with every new lesson."
 SYSTEMS = {
     ApplyPrompt.PLAIN: SYSTEM,
     ApplyPrompt.PURPOSE: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} Answer with the shortened notes only.",
+    ApplyPrompt.COUNTS: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} {COUNTS} Answer with the shortened notes only.",
 }
 PROMPT = """Shorten these notes to at most {keep} characters.
 
@@ -116,5 +119,5 @@ class CompressApply(Apply):
 
     def describe(self) -> str:
         reduce = "; the lessons of a key are combined into their mean" if self.reduce_type is ReduceType.MEAN else ""
-        reduce += "; told what the notes are for" if self.prompt is ApplyPrompt.PURPOSE else ""
+        reduce += {ApplyPrompt.PLAIN: "", ApplyPrompt.PURPOSE: "; told what the notes are for", ApplyPrompt.COUNTS: "; told what the notes are for and to count"}[self.prompt]
         return f"compress: {self.model.to_string()} shortens the entry to (1 - alpha) B characters, then the lesson is appended{reduce}"
