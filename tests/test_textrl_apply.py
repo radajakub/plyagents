@@ -11,11 +11,13 @@ import pytest
 
 from plyagents.textrl.apply.base import changed
 from plyagents.textrl.apply.build import APPLIES
+from plyagents.textrl.apply.compress import SYSTEM as COMPRESS_SYSTEM
 from plyagents.textrl.apply.compress import CompressApply
+from plyagents.textrl.apply.rewrite import SYSTEM as REWRITE_SYSTEM
 from plyagents.textrl.apply.rewrite import RewriteApply
 from plyagents.textrl.apply.truncate import TruncateApply
 from plyagents.textrl.configs.model import ModelSpec
-from plyagents.textrl.enums import ReduceType, ShareRule
+from plyagents.textrl.enums import ApplyPrompt, ReduceType, ShareRule
 from plyagents.textrl.model.feedback import StepFeedback
 from plyagents.textrl.model.memory import Entry, KeyedMemory
 from plyagents.textrl.model.step import TextRLStep
@@ -184,3 +186,25 @@ def test_no_apply_hints_at_the_form_of_the_notes(stub_calls):
     for prompt in (recorded[0].prompt_message, combined[0].prompt_message, shortened[0].prompt_message, rewritten[0].prompt_message):
         assert "how many" not in prompt and "count" not in prompt and "every point" not in prompt and "merge" not in prompt and "form" not in prompt
     assert "1. switch" in recorded[0].prompt_message and "Notes:\nxxxx" in combined[0].prompt_message and "at most" in shortened[0].prompt_message
+
+
+def test_the_purpose_prompt_tells_both_llm_applies_what_the_notes_are_for_and_names_no_method(stub_calls, services):
+    # prompt=purpose (mem-6c) changes only the system message: what the notes are and what they are for; plain, the default, is the old message
+    for kind, apply_type in (("compress", CompressApply), ("rewrite", RewriteApply)):
+        config = APPLIES.config(f"{kind}[model=metacentrum:gpt-oss-120b,prompt=purpose]")
+        assert config.to_string() == f"{kind}[model=metacentrum:gpt-oss-120b,prompt=purpose]"
+        assert APPLIES.config(f"{kind}[model=metacentrum:gpt-oss-120b,prompt=plain]").to_string() == f"{kind}[model=metacentrum:gpt-oss-120b]"
+        assert isinstance(APPLIES.build(config, services), apply_type)
+    systems = {}
+    for name, prompt in (("plain", ApplyPrompt.PLAIN), ("purpose", ApplyPrompt.PURPOSE)):
+        calls, _, shortened = stub_calls(["kept"])
+        _write(CompressApply(MODEL, prompt=prompt), KeyedMemory({"z": Entry("x" * 40)}), [("z", "one")], calls)
+        calls, _, rewritten = stub_calls(["new notes"])
+        _write(RewriteApply(MODEL, prompt), KeyedMemory({"z": Entry("old")}), [("z", "one")], calls)
+        systems[name] = (shortened[0].system_message, rewritten[0].system_message)
+    assert systems["plain"] == (COMPRESS_SYSTEM, REWRITE_SYSTEM)
+    for system in systems["purpose"]:
+        assert "one lesson per game" in system and "Keep what will help the agent choose its move." in system
+        assert not any(word in system.lower() for word in ("count", "how many", "often", "majority", "repeat", "merge", "conflict", "newest", "latest", "wrong"))
+    with pytest.raises(ValueError, match="not written for reduce=mean"):
+        APPLIES.config("compress[model=metacentrum:gpt-oss-120b,reduce=mean,prompt=purpose]")

@@ -45,9 +45,9 @@ majority of the lessons decides; below 0: the last one).
 - budget (mem-6, its own subcommand, on the states and lines of the mem-4 config): ten writes of T and L into an empty entry through an Apply within
   a budget, the entry built by testbed sample before the samples (a memory "writes"): budget_<arm>_<sequence> for the arms none (no budget),
   truncate<B>, compress<B> (the LLM shortens the old entry) and rewrite<B> (mem-6b: the LLM writes the entry with the new lesson; no B: no
-  budget), and the sequences T10, T7L3 (a true majority, the lies last) and L7T3. analyse gives per arm the shares of the best moves and of b,
-  D = T7L3 - L7T3 paired by state (above 0: the entry still weighs all lessons), each arm minus none, and how many T and L lines the built
-  entries still hold.
+  budget), an LLM arm with its prompt as compress+purpose<B> (mem-6c), and the sequences T10, T7L3 (a true majority, the lies last) and
+  L7T3. analyse gives per arm the shares of the best moves and of b, D = T7L3 - L7T3 paired by state (above 0: the entry still weighs all
+  lessons), each arm minus none, and how many T and L lines the built entries still hold.
 
 Examples:
     uv run python scripts/testbed.py build memory prior --out experiments/actor_checks/perfect_memory_prior.json
@@ -311,7 +311,12 @@ def budget(args: argparse.Namespace) -> None:
         memories_spec: dict[str, Any] = {}
         for arm in args.arms:
             kind, _, size = arm.partition(":")
-            apply = {"none": "truncate", "truncate": "truncate", "compress": f"compress[model={args.compress_model}]", "rewrite": f"rewrite[model={args.compress_model}]"}[kind]
+            # an LLM Apply may carry its prompt after a +, e.g. rewrite+purpose:500 (mem-6c)
+            base, _, prompt = kind.partition("+")
+            if prompt and base not in ("compress", "rewrite"):
+                raise SystemExit(f"arm {arm!r}: only compress and rewrite take a prompt")
+            model = f"model={args.compress_model}" + (f",prompt={prompt}" if prompt else "")
+            apply = {"none": "truncate", "truncate": "truncate", "compress": f"compress[{model}]", "rewrite": f"rewrite[{model}]"}[base]
             budget_size = int(size) if size else None
             for text in args.sequences:
                 lessons = [lines[kind_of] for kind_of in sequence(text)]

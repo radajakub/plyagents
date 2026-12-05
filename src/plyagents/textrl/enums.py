@@ -50,6 +50,13 @@ class ReduceType(ExtendedEnum):
     MEAN = "mean"
 
 
+class ApplyPrompt(ExtendedEnum):
+    # what an LLM Apply's system message says about the notes: nothing (plain), or what they are and what they are for, with no rule on how to
+    # shorten or combine them (purpose, mem-6c); a new wording is a new value
+    PLAIN = "plain"
+    PURPOSE = "purpose"
+
+
 class ExploreLevel(ExtendedEnum):
     # the exploration line in the LLM actor's prompt in training: none, or a generic reason to try a move it is unsure about; a new wording is a new value
     OFF = "off"

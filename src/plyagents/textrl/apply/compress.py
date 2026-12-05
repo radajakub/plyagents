@@ -8,13 +8,22 @@ from pydantic import BaseModel
 from plyagents.textrl.apply.base import Apply, Shortened
 from plyagents.textrl.configs.components import ComponentParams
 from plyagents.textrl.configs.model import ModelSpec
-from plyagents.textrl.enums import ReduceType
+from plyagents.textrl.enums import ApplyPrompt, ReduceType
 from plyagents.textrl.model.memory import MemoryWrite
 from plyagents.textrl.utils.calls import Calls
 from plyagents.textrl.utils.options import read_options
 
 # no hint on how to shorten or combine (keep every point, counts, no merging): the model finds its own form within the share (decided 2026-11-18)
 SYSTEM = "You shorten the notes an agent keeps about one situation in a game. Answer with the shortened notes only."
+# prompt=purpose (mem-6c, Jakub 2026-12-05): what the notes are and what they are for, and to keep what helps; still no rule on how to shorten
+PURPOSE = (
+    "The notes are lessons the agent wrote after games in which it was in this situation, one lesson per game. The agent reads the notes before it"
+    " chooses its move in this situation, to play better than in the earlier games. Keep what will help the agent choose its move."
+)
+SYSTEMS = {
+    ApplyPrompt.PLAIN: SYSTEM,
+    ApplyPrompt.PURPOSE: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} Answer with the shortened notes only.",
+}
 PROMPT = """Shorten these notes to at most {keep} characters.
 
 Notes:
@@ -44,14 +53,21 @@ class CompressParams(ComponentParams):
     model: ModelSpec | None = None
     # what a write makes of several gradients of a key: join them (their sum), or combine them into their mean in one call
     reduce: ReduceType = ReduceType.JOIN
+    # what the system message of the shortening call says about the notes (reduce=mean keeps its own prompts, so only plain goes with it)
+    prompt: ApplyPrompt = ApplyPrompt.PLAIN
 
     @classmethod
     def from_string(cls, params_string: str) -> CompressParams:
-        options = read_options(params_string, {"model", "reduce"}, "compress")
+        options = read_options(params_string, {"model", "reduce", "prompt"}, "compress")
         reduce = ReduceType.from_value(options.get("reduce", cls.reduce.value))
         if reduce is None:
             raise ValueError(f"Invalid compress reduce {options['reduce']!r}; choose from {ReduceType.values()}")
-        return cls(ModelSpec.from_string(options["model"]) if "model" in options else None, reduce)
+        prompt = ApplyPrompt.from_value(options.get("prompt", cls.prompt.value))
+        if prompt is None:
+            raise ValueError(f"Invalid compress prompt {options['prompt']!r}; choose from {ApplyPrompt.values()}")
+        if reduce is ReduceType.MEAN and prompt is not ApplyPrompt.PLAIN:
+            raise ValueError(f"compress prompt={prompt.value} is not written for reduce=mean: {params_string!r}")
+        return cls(ModelSpec.from_string(options["model"]) if "model" in options else None, reduce, prompt)
 
 
 def _numbered(parts: tuple[str, ...]) -> str:
@@ -61,16 +77,18 @@ def _numbered(parts: tuple[str, ...]) -> str:
 class CompressApply(Apply):
     # an LLM shortens the old entry to its share, every point in proportion (one call); an answer over the share is cut. With reduce=mean the
     # gradients of a key are combined in that same call (one call when the entry needs shortening, else one call to combine)
-    def __init__(self, model: ModelSpec, reduce: ReduceType = ReduceType.JOIN) -> None:
+    def __init__(self, model: ModelSpec, reduce: ReduceType = ReduceType.JOIN, prompt: ApplyPrompt = ApplyPrompt.PLAIN) -> None:
         self.model = model
         self.reduce_type = reduce
+        self.prompt = prompt
+        self.system = SYSTEMS[prompt]
 
     async def shorten(self, old: str, keep: int, calls: Calls, role: str, about: dict[str, Any] | None = None) -> Shortened:
         if len(old) <= keep:
             return Shortened(old, False)
         if keep == 0:
             return Shortened("", False)
-        answer = await calls.text(role, self.model.config, SYSTEM, PROMPT.format(keep=keep, notes=old), about)
+        answer = await calls.text(role, self.model.config, self.system, PROMPT.format(keep=keep, notes=old), about)
         text = answer.output.strip()
         return Shortened(text[:keep], len(text) > keep, answer.index)
 
@@ -98,4 +116,5 @@ class CompressApply(Apply):
 
     def describe(self) -> str:
         reduce = "; the lessons of a key are combined into their mean" if self.reduce_type is ReduceType.MEAN else ""
+        reduce += "; told what the notes are for" if self.prompt is ApplyPrompt.PURPOSE else ""
         return f"compress: {self.model.to_string()} shortens the entry to (1 - alpha) B characters, then the lesson is appended{reduce}"

@@ -12,7 +12,7 @@ APPLIES: Collection[ApplyType, Apply] = Collection(
     ApplyType,
     {
         ApplyType.TRUNCATE: ComponentSpec(NoParams, lambda params, services: TruncateApply()),
-        ApplyType.COMPRESS: ComponentSpec(CompressParams, lambda params, services: CompressApply(require_model(params.model, "compress", services), params.reduce)),
-        ApplyType.REWRITE: ComponentSpec(RewriteParams, lambda params, services: RewriteApply(require_model(params.model, "rewrite", services))),
+        ApplyType.COMPRESS: ComponentSpec(CompressParams, lambda params, services: CompressApply(require_model(params.model, "compress", services), params.reduce, params.prompt)),
+        ApplyType.REWRITE: ComponentSpec(RewriteParams, lambda params, services: RewriteApply(require_model(params.model, "rewrite", services), params.prompt)),
     },
 )
