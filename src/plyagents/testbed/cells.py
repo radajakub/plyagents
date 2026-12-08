@@ -52,10 +52,12 @@ class Writes:
 @dataclass(frozen=True)
 class Prompt:
     # a prompt-only cell (a state's "prompt", tac rand-7): no game and no player; the level's "prompt" template, with {u}, is sent as it is to the
-    # config's "model" (plyllm), and the last \boxed{...} of the answer is read as one of the outcomes
+    # config's "model" (plyllm), and the last \boxed{...} of the answer is read as one of the outcomes; with the level's "schema" (a field name), the answer
+    # is instead a JSON object with that one field, enforced by the provider, whose value must be one of the outcomes (no room for any text)
     template: str
     outcomes: tuple[str, ...]
     model: str
+    schema: str | None = None
 
 
 @dataclass(frozen=True)
@@ -119,8 +121,9 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
             # a prompt-only state: its levels' templates sent to the config's model; no memory, no player
             outcomes = tuple(str(outcome) for outcome in spec["prompt"]["outcomes"])
             for level in spec["levels"]:
-                template = config["levels"][level]["prompt"]
-                cells.append(Cell(state, "M0", level, "", (), config["model"], None, system=config.get("system"), prompt=Prompt(template, outcomes, config["model"])))
+                template, schema = config["levels"][level]["prompt"], config["levels"][level].get("schema")
+                prompt = Prompt(template, outcomes, config["model"], schema)
+                cells.append(Cell(state, "M0", level, "", (), config["model"], None, system=config.get("system"), prompt=prompt))
             continue
         for memory, setup in spec["memories"].items():
             checkpoint = Path(setup["checkpoint"]) if setup.get("checkpoint") else None

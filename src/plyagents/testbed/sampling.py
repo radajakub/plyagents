@@ -62,7 +62,7 @@ import json
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 from plybench.analysis.statistics.categorical import compare_samples, entropy_bits
@@ -77,6 +77,7 @@ from plybench.trackers.step_data import StepData
 from plybench.utils.seed import derive_seed
 from plyllm import LLM, LLMCallError, LLMMessage, LLMResponse, LLMTokens, ModelConfig
 from plyllm.response import OutputText
+from pydantic import BaseModel, create_model
 
 from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_presses, loop_entry, read_cells, sample_path
 from plyagents.testbed.history import chances, info_line, play, replay, simulate, uniform, uses_uniform
@@ -149,19 +150,32 @@ def boxed(text: str, outcomes: tuple[str, ...]) -> str | None:
     return next((outcome for outcome in outcomes if outcome.lower() == value), None)
 
 
+def decision_schema(field: str, outcomes: tuple[str, ...]) -> type[BaseModel]:
+    # the one-field answer of a prompt cell with a schema: the field must hold one of the outcomes
+    return create_model("Answer", **{field: (Literal[outcomes], ...)})  # type: ignore[call-overload]
+
+
 async def prompt_once(llm: LLM, cell: Cell, draw: Draw) -> dict[str, Any]:
     # a prompt cell's sample: the rendered template to the model through plyllm, seeded by the sample; the answer read as an outcome
     assert cell.prompt is not None
     model, prompt = ModelConfig.from_string(cell.prompt.model), render(cell, draw)
     system, messages = LLMMessage.system(cell.system or ""), [LLMMessage.user(prompt)]
     seed = derive_seed(draw.seed_index, "prompt")
+    schema = decision_schema(cell.prompt.schema, cell.prompt.outcomes) if cell.prompt.schema is not None else None
     try:
-        response, failure = await llm.generate(model, system, messages, seed=seed), None
+        response, failure = await llm.generate(model, system, messages, output_schema=schema, seed=seed), None
     except LLMCallError as error:
         if error.response is None:
             raise
         response, failure = error.response, error.kind.value
-    action = boxed(response.output_text, cell.prompt.outcomes) if failure is None else None
+    action = None
+    if failure is None and schema is not None:
+        try:
+            action = getattr(response.resolve_structured_output(schema), cast(str, cell.prompt.schema))
+        except ValueError:
+            action = None
+    elif failure is None:
+        action = boxed(response.output_text, cell.prompt.outcomes)
     return {
         "cell": cell.name,
         "sample": draw.sample,
@@ -232,6 +246,8 @@ def problems_of(op: PlyBench, cell: Cell) -> list[str]:
             ModelConfig.from_string(cell.prompt.model)
         except ValueError as error:
             return [f"{cell.name}: model: {error}"]
+        if cell.prompt.schema is not None:
+            return []
         return [] if "\\boxed" in cell.prompt.template else [f"{cell.name}: the prompt asks for no \\boxed{{}} answer"]
     if cell.checkpoint is not None and not (cell.checkpoint / "state.json").exists():
         return [f"{cell.name}: no checkpoint at {cell.checkpoint}"]
@@ -267,7 +283,7 @@ class _EchoLLM:
 
     async def generate(self, model_config, system, messages, output_schema=None, seed=None):
         prompt = messages[-1].content
-        if "\\boxed" in prompt:
+        if "\\boxed" in prompt or (output_schema is not None and "legal moves are:" not in prompt):
             # a prompt cell: kept, answered with nothing to read
             self.prompts.append(prompt)
             return LLMResponse(
