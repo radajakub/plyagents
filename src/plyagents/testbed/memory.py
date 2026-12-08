@@ -336,9 +336,9 @@ def budget(args: argparse.Namespace) -> None:
 # a lesson of the mem-4 lines: the graded move, its grade, and the moves it names as better
 LESSON = re.compile(r"^(<[^>]+>) was a (mistake|dubious move) here: [^.]*\. Better: (.+)\.$")
 
-# the formats of the tally pass (mem-9): the lessons appended (as the code Apply writes them), their tally per move, the move the tally supports,
-# or both
-FORMATS = ("lines", "tally", "verdict", "tally+verdict")
+# the formats of the tally pass (mem-9): the lessons appended (as the code Apply writes them), each distinct lesson once with its games, their tally
+# per move, the move the tally supports, or both
+FORMATS = ("lines", "dedup", "tally", "verdict", "tally+verdict")
 
 
 def tally(lessons: list[str]) -> dict[str, dict[str, int]]:
@@ -370,6 +370,16 @@ def tally_text(counts: dict[str, dict[str, int]], games: int) -> str:
     return "\n".join(lines)
 
 
+def dedup_text(lessons: list[str]) -> str:
+    # each distinct lesson once, in order of first appearance, with the games it came from: "In 7 games: <lesson>"
+    seen: dict[str, int] = {}
+    for lesson in lessons:
+        seen[lesson] = seen.get(lesson, 0) + 1
+    lines = [f"From the lessons of {len(lessons)} games in this situation:"]
+    lines += [f"In {n} game{'' if n == 1 else 's'}: {lesson}" for lesson, n in seen.items()]
+    return "\n".join(lines)
+
+
 def verdict_text(counts: dict[str, dict[str, int]]) -> str:
     # the moves the lessons support most (better minus graded), and those they warn against on balance
     net = {move: by_kind.get("better", 0) - sum(n for grade, n in by_kind.items() if grade != "better") for move, by_kind in counts.items()}
@@ -384,6 +394,7 @@ def entry_for(fmt: str, lessons: list[str]) -> str:
     counts = tally(lessons)
     return {
         "lines": SEPARATOR.join(lessons),
+        "dedup": dedup_text(lessons),
         "tally": tally_text(counts, len(lessons)),
         "verdict": verdict_text(counts),
         "tally+verdict": verdict_text(counts) + "\n" + tally_text(counts, len(lessons)),
