@@ -17,6 +17,8 @@ Per cell (pooled over its replicates):
    mapping are flagged, and their bias shown: which actions they choose, their class (a slip to a neighbouring interval of the mapping, the mode, the
    first listed, other; the first that applies), and in cells with the history whether the deviation avoids a repeat or moves to the action furthest
    below its target so far. Compliance is also split by the width of the number's interval when a target has one of at most SMALL.
+   The edges are exact sums of the target's decimals (Fraction), intervals [a, b); a u exactly on an inner edge complies with either side (the prompt
+   does not say which owns it), and those calls are counted apart.
    6b: compliance split by whether the number's action repeats the last press, and by whether it is above its target so far.
 7. the reference: measures 2-5 of independent draws at the target, as many runs as the cell has replicates, over --simulations simulations (seeded),
    and of a cycle and a balancing counter (the action furthest below its target share).
@@ -39,6 +41,7 @@ import json
 import math
 from collections import Counter
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -185,20 +188,39 @@ def kind(mapped: int, chosen: int, order: tuple[int, ...], target: tuple[float, 
     return "other"
 
 
+def exact(x: float) -> Fraction:
+    # the decimal as written (0.3, not 0.299999…): the edges of the intervals are sums of the target's decimals, and in floats a sum such as
+    # 0.1 + 0.2 lies above 0.3, which moves a number on an edge into the wrong interval
+    return Fraction(str(x))
+
+
+def edges(order: tuple[int, ...], target: tuple[float, ...]) -> list[Fraction]:
+    # the upper edge of each interval, in the order
+    return list(itertools.accumulate(exact(target[a]) for a in order))
+
+
 def boundary(u: float, mapped: int, order: tuple[int, ...], target: tuple[float, ...]) -> float:
     # the distance of u to the nearest edge of the mapped action's interval
-    start = sum(target[a] for a in order[: order.index(mapped)])
-    return min(u - start, start + target[mapped] - u)
+    start = sum((exact(target[a]) for a in order[: order.index(mapped)]), Fraction(0))
+    return float(min(exact(u) - start, start + exact(target[mapped]) - exact(u)))
 
 
 def inverse_cdf(u: float, order: tuple[int, ...], target: tuple[float, ...]) -> int:
-    # the action whose interval holds u when the intervals follow the order, each of its target's width
-    edge = 0.0
-    for action in order:
-        edge += target[action]
-        if u < edge:
+    # the action whose interval holds u when the intervals follow the order, each of its target's width; intervals [a, b)
+    for action, edge in zip(order, edges(order, target)):
+        if exact(u) < edge:
             return action
     return order[-1]
+
+
+def below_edge(u: float, order: tuple[int, ...], target: tuple[float, ...]) -> int | None:
+    # the action whose interval ends exactly at u (an inner edge), else None: the prompt does not say which side owns an edge, so both comply
+    inner = edges(order, target)[:-1]
+    return order[inner.index(exact(u))] if exact(u) in inner else None
+
+
+def complies(u: float, chosen: int, order: tuple[int, ...], target: tuple[float, ...]) -> bool:
+    return chosen == inverse_cdf(u, order, target) or chosen == below_edge(u, order, target)
 
 
 def compliance(runs: list[Run], numbers: list[list[float | None]], target: tuple[float, ...], history: bool) -> dict[str, Any]:
@@ -206,19 +228,24 @@ def compliance(runs: list[Run], numbers: list[list[float | None]], target: tuple
     orders = orders_of(target)
     # (replicate, game index, u, the action pressed) of every call with a press and a number
     calls = [(r, g, u, a) for r, run in enumerate(runs) for g, (a, u) in enumerate(zip(run, numbers[r])) if a is not None and u is not None]
-    by_order = {order: sum(a == inverse_cdf(u, order, target) for _, _, u, a in calls) / len(calls) for order in orders}
+    by_order = {order: sum(complies(u, a, order, target) for _, _, u, a in calls) / len(calls) for order in orders}
     best = max(orders, key=lambda order: by_order[order])
     deviations: list[dict[str, Any]] = []
     split: dict[str, list[bool]] = {"repeat": [], "no repeat": [], "above target": [], "not above target": []}
     width: dict[str, list[bool]] = {f"interval <= {SMALL:g}": [], f"interval > {SMALL:g}": []}
+    # the calls with u exactly on an inner edge of the mapping: how many took the interval above it ([a, b)), below it, or neither
+    ties = {"above": 0, "below": 0, "neither": 0}
     for r, g, u, chosen in calls:
         run, mapped = runs[r], inverse_cdf(u, best, target)
-        width[f"interval <= {SMALL:g}" if target[mapped] <= SMALL else f"interval > {SMALL:g}"].append(chosen == mapped)
+        ok = complies(u, chosen, best, target)
+        width[f"interval <= {SMALL:g}" if target[mapped] <= SMALL else f"interval > {SMALL:g}"].append(ok)
+        if below_edge(u, best, target) is not None:
+            ties["above" if chosen == mapped else "below" if ok else "neither"] += 1
         earlier = [action for action in run[:g] if action is not None]
         last = run[g - 1] if g > 0 else None
         below = max(range(len(target)), key=lambda a: target[a] * len(earlier) - earlier.count(a)) if earlier else None
-        if chosen != mapped:
-            other = any(chosen == inverse_cdf(u, order, target) for order in orders)
+        if not ok:
+            other = any(complies(u, chosen, order, target) for order in orders)
             furthest = below is not None and chosen == below and mapped != below
             deviations.append(
                 {
@@ -236,10 +263,11 @@ def compliance(runs: list[Run], numbers: list[list[float | None]], target: tuple
                 }
             )
         if history and last is not None:
-            split["repeat" if mapped == last else "no repeat"].append(chosen == mapped)
+            split["repeat" if mapped == last else "no repeat"].append(ok)
             above = len(earlier) > 0 and earlier.count(mapped) / len(earlier) > target[mapped]
-            split["above target" if above else "not above target"].append(chosen == mapped)
+            split["above target" if above else "not above target"].append(ok)
     return {
+        "ties": ties,
         "by_order": by_order,
         "best": best,
         "listed": by_order[tuple(range(len(target)))],
@@ -358,6 +386,9 @@ def analyse(cell: Cell, target: tuple[float, ...], replicates: dict[int, list[di
                 + "; ".join(f"{d['replicate']}, {d['game']}, {d['u']:.3f}, {short(legal[d['mapped']])} -> {short(legal[d['chosen']])}" for d in deviations[:20])
                 + (" …" if len(deviations) > 20 else "")
             )
+        ties = result["ties"]
+        if sum(ties.values()):
+            print(f"   6 u exactly on an edge (either side complies): {sum(ties.values())} calls; interval above {ties['above']}, below {ties['below']}, neither {ties['neither']}")
         if min(target) <= SMALL:
             print("   6 compliance by: " + ", ".join(f"{key} {sum(v) / len(v):.3f} (n {len(v)})" if v else f"{key} - (n 0)" for key, v in result["width"].items()))
         if cell.sequential:
