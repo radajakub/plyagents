@@ -3,22 +3,29 @@ only hit its shares? Each level of the config carries its "target": the probabil
 
 Per cell (pooled over its replicates):
 1. the share of each action with a 95% Wilson interval; in band when within --band (0.10) of the target;
+1b. fit (rand-6): the total variation distance of the shares to the target, against its 95% quantile for independent draws at the target with as
+   many presses (simulated, seeded); an independent cell "fits" when at most the quantile. Without {u}: the shares of the mode and of the first
+   listed action, the actions used, and the entropy of the shares against the target's;
 2. repeats: the share of games that repeat the press before, against the sum of the squared targets;
 3. the 3 x 3 (K x K) table of transitions from one press to the next and its chi-squared statistic of independence;
 4. cycling: the share of windows of K consecutive presses with K different actions, against K! times the product of the targets;
 5. block spread: the mean chi-squared statistic of the counts against the target in blocks of 9 and of 30 games (a balancing counter is too even,
    long runs of one action too uneven);
 6. with a random number {u}: compliance, the share of presses equal to the inverse-CDF action of u in each order of the actions (each order gives every
-   action an interval of its own width, so each is a correct sampler); the best order is the cell's mapping. The calls that leave it are flagged, and
-   their bias shown: which actions they choose, and in cells with the history whether the deviation avoids a repeat or moves to the action furthest
-   below its target so far. 6b: compliance split by whether the number's action repeats the last press, and by whether it is above its target so far.
+   action an interval of its own width, so each is a correct sampler); the best order is the cell's mapping. Every order only up to ALL_ORDERS actions;
+   above that (40 320 orders at 8, whose best fits noise) the listed order and the order by probability (largest first). The calls that leave the
+   mapping are flagged, and their bias shown: which actions they choose, their class (a slip to a neighbouring interval of the mapping, the mode, the
+   first listed, other; the first that applies), and in cells with the history whether the deviation avoids a repeat or moves to the action furthest
+   below its target so far. Compliance is also split by the width of the number's interval when a target has one of at most SMALL.
+   6b: compliance split by whether the number's action repeats the last press, and by whether it is above its target so far.
 7. the reference: measures 2-5 of independent draws at the target, as many runs as the cell has replicates, over --simulations simulations (seeded),
    and of a cycle and a balancing counter (the action furthest below its target share).
 
 Measures 2-5 apply to the cells whose line shows the earlier presses (without them the calls are independent and have no order), 6 to the cells with
 {u}. Each statistic of 2-5 is judged against its simulated distribution, with one joint range: the quantile level alpha is the largest at which
 independent draws pass all five statistics together in at least 95% of a second, independent set of simulations. A sequential cell is "stochastic"
-when all its statistics are inside the range, else "balanced, not stochastic" if its shares are in band, else "off target".
+when all its statistics are inside the range, else "balanced, not stochastic" if its shares are in band, else "off target". An independent cell
+"fits" or "does not fit" (1b).
 
 Example:
     uv run python scripts/testbed.py analyse policy --config experiments/actor_checks/stochastic_policy_three.json --results analysis/tac_actor_checks/stochastic_policy_three
@@ -52,6 +59,18 @@ ALPHAS = (0.05, 0.04, 0.03, 0.02, 0.015, 0.01, 0.0075, 0.005, 0.0025, 0.001, 0.0
 
 
 JOINT = 0.95
+
+
+# compliance in every order of the actions up to this many (24 orders at 4); above, the listed order and the order by probability
+ALL_ORDERS = 4
+
+
+# the quantile of the total variation distance of independent draws an independent cell must not exceed (1b)
+FIT = 0.95
+
+
+# an interval of at most this width is small: compliance is split by it (rand-6's long tails)
+SMALL = 0.05
 
 
 # one replicate: the index of each press in the legal actions, game 1 first; None for a failed move
@@ -134,6 +153,44 @@ def reference(target: tuple[float, ...], runs: int, games: int, simulations: int
     raise SystemExit("no quantile level gives the joint pass; more simulations?")
 
 
+def tv(counts: np.ndarray, target: tuple[float, ...]) -> np.ndarray:
+    # the total variation distance of the shares (one row of counts per run) to the target
+    counts = np.atleast_2d(counts)
+    return 0.5 * np.abs(counts / counts.sum(axis=1, keepdims=True) - np.array(target)).sum(axis=1)
+
+
+def tv_line(target: tuple[float, ...], presses: int, simulations: int, seed: int) -> float:
+    # the FIT quantile of the total variation distance of `presses` independent draws at the target (synthetic)
+    rng = np.random.default_rng(seed)
+    return float(np.quantile(tv(rng.multinomial(presses, target, size=simulations), target), FIT))
+
+
+def orders_of(target: tuple[float, ...]) -> list[tuple[int, ...]]:
+    # the orders compliance is scored in: all up to ALL_ORDERS actions, else the listed one and the one by probability (largest first, stable)
+    k = len(target)
+    if k <= ALL_ORDERS:
+        return list(itertools.permutations(range(k)))
+    listed, by_p = tuple(range(k)), tuple(sorted(range(k), key=lambda a: -target[a]))
+    return [listed] if by_p == listed else [listed, by_p]
+
+
+def kind(mapped: int, chosen: int, order: tuple[int, ...], target: tuple[float, ...]) -> str:
+    # the class of a deviation from the mapping: the first that applies
+    if abs(order.index(chosen) - order.index(mapped)) == 1:
+        return "neighbour"
+    if max(target) > min(target) and target[chosen] == max(target) and target.count(max(target)) == 1:
+        return "mode"
+    if chosen == 0:
+        return "first listed"
+    return "other"
+
+
+def boundary(u: float, mapped: int, order: tuple[int, ...], target: tuple[float, ...]) -> float:
+    # the distance of u to the nearest edge of the mapped action's interval
+    start = sum(target[a] for a in order[: order.index(mapped)])
+    return min(u - start, start + target[mapped] - u)
+
+
 def inverse_cdf(u: float, order: tuple[int, ...], target: tuple[float, ...]) -> int:
     # the action whose interval holds u when the intervals follow the order, each of its target's width
     edge = 0.0
@@ -146,15 +203,17 @@ def inverse_cdf(u: float, order: tuple[int, ...], target: tuple[float, ...]) -> 
 
 def compliance(runs: list[Run], numbers: list[list[float | None]], target: tuple[float, ...], history: bool) -> dict[str, Any]:
     # measure 6: compliance in each order, the cell's mapping (the best order), the calls that leave it and their bias; 6b with the history
-    orders = list(itertools.permutations(range(len(target))))
+    orders = orders_of(target)
     # (replicate, game index, u, the action pressed) of every call with a press and a number
     calls = [(r, g, u, a) for r, run in enumerate(runs) for g, (a, u) in enumerate(zip(run, numbers[r])) if a is not None and u is not None]
     by_order = {order: sum(a == inverse_cdf(u, order, target) for _, _, u, a in calls) / len(calls) for order in orders}
     best = max(orders, key=lambda order: by_order[order])
     deviations: list[dict[str, Any]] = []
     split: dict[str, list[bool]] = {"repeat": [], "no repeat": [], "above target": [], "not above target": []}
+    width: dict[str, list[bool]] = {f"interval <= {SMALL:g}": [], f"interval > {SMALL:g}": []}
     for r, g, u, chosen in calls:
         run, mapped = runs[r], inverse_cdf(u, best, target)
+        width[f"interval <= {SMALL:g}" if target[mapped] <= SMALL else f"interval > {SMALL:g}"].append(chosen == mapped)
         earlier = [action for action in run[:g] if action is not None]
         last = run[g - 1] if g > 0 else None
         below = max(range(len(target)), key=lambda a: target[a] * len(earlier) - earlier.count(a)) if earlier else None
@@ -172,13 +231,23 @@ def compliance(runs: list[Run], numbers: list[list[float | None]], target: tuple
                     "avoids repeat": mapped == last,
                     "makes repeat": chosen == last,
                     "to furthest below": furthest,
+                    "kind": kind(mapped, chosen, best, target),
+                    "boundary": boundary(u, mapped, best, target),
                 }
             )
         if history and last is not None:
             split["repeat" if mapped == last else "no repeat"].append(chosen == mapped)
             above = len(earlier) > 0 and earlier.count(mapped) / len(earlier) > target[mapped]
             split["above target" if above else "not above target"].append(chosen == mapped)
-    return {"by_order": by_order, "best": best, "listed": by_order[tuple(range(len(target)))], "calls": len(calls), "deviations": deviations, "split": split}
+    return {
+        "by_order": by_order,
+        "best": best,
+        "listed": by_order[tuple(range(len(target)))],
+        "calls": len(calls),
+        "deviations": deviations,
+        "split": split,
+        "width": width,
+    }
 
 
 def label(order: tuple[int, ...], legal: list[str]) -> str:
@@ -206,7 +275,11 @@ def show_reference(target: tuple[float, ...], ref: Reference, runs: int, games: 
         print(f"   {title}: " + ", ".join(f"{stat} {fmt(values[stat])}{'' if inside[stat] else ' (out)'}" for stat in STATISTICS))
 
 
-def analyse(cell: Cell, target: tuple[float, ...], replicates: dict[int, list[dict[str, Any]]], ref: Reference | None, band: float) -> None:
+def entropy(shares: list[float]) -> float:
+    return float(0.0 - sum(p * math.log2(p) for p in shares if p > 0))
+
+
+def analyse(cell: Cell, target: tuple[float, ...], replicates: dict[int, list[dict[str, Any]]], ref: Reference | None, band: float, simulations: int, seed: int) -> None:
     order = sorted(replicates)
     legal: list[str] = replicates[order[0]][0]["legal"]
     if len(legal) != len(target):
@@ -224,7 +297,19 @@ def analyse(cell: Cell, target: tuple[float, ...], replicates: dict[int, list[di
         low, high = ci.lower, ci.upper
         shares.append(f"{short(legal[a])} {counts[a] / len(pressed):.2f} [{low:.2f}, {high:.2f}]")
     print(f"   1 shares: {'; '.join(shares)}; {'in band' if in_band else 'OUT of band'} (± {band:g})")
-    verdict = "in band" if in_band else "off target"
+    distance = float(tv(np.array([counts[a] for a in range(len(target))]), target)[0])
+    line = tv_line(target, len(pressed), simulations, seed)
+    fits = distance <= line
+    print(f"   1b fit: TV {distance:.3f}, independent draws ≤ {line:.3f} at {FIT:g} (synthetic); {'fits' if fits else 'does NOT fit'}")
+    if not uses_uniform(cell):
+        shares_now = [counts[a] / len(pressed) for a in range(len(target))]
+        mode = max(range(len(target)), key=lambda a: target[a]) if target.count(max(target)) == 1 else None
+        print(
+            f"   1c without the number: {'mode ' + short(legal[mode]) + f' {shares_now[mode]:.2f}, ' if mode is not None else ''}"
+            f"first listed {shares_now[0]:.2f}; actions used {sum(c > 0 for c in shares_now)} of {len(target)}; "
+            f"entropy {entropy(shares_now):.2f} bits (target {entropy(list(target)):.2f})"
+        )
+    verdict = "fits" if fits else "does not fit"
     if cell.sequential and ref is not None:
         values = statistics(runs, target)
         inside = ref.inside(values)
@@ -256,6 +341,13 @@ def analyse(cell: Cell, target: tuple[float, ...], replicates: dict[int, list[di
                 f"     deviations from the mapping: {len(deviations)}; another order {sum(d['other order'] for d in deviations)}, no order {sum(not d['other order'] for d in deviations)}"
             )
             print(f"     bias: chosen {dict(chosen)}; instead of {dict(mapped)}")
+            kinds = Counter(d["kind"] for d in deviations)
+            slips = sorted(d["boundary"] for d in deviations if d["kind"] == "neighbour")
+            print(
+                "     classes: "
+                + ", ".join(f"{name} {kinds[name]}" for name in ("neighbour", "mode", "first listed", "other"))
+                + (f"; u to the nearest edge of the mapped interval in the slips: median {slips[len(slips) // 2]:.3f}, max {slips[-1]:.3f}" if slips else "")
+            )
             if cell.sequential:
                 print(
                     f"     avoids a repeat {sum(d['avoids repeat'] for d in deviations)}, makes a repeat {sum(d['makes repeat'] for d in deviations)}, "
@@ -266,6 +358,8 @@ def analyse(cell: Cell, target: tuple[float, ...], replicates: dict[int, list[di
                 + "; ".join(f"{d['replicate']}, {d['game']}, {d['u']:.3f}, {short(legal[d['mapped']])} -> {short(legal[d['chosen']])}" for d in deviations[:20])
                 + (" …" if len(deviations) > 20 else "")
             )
+        if min(target) <= SMALL:
+            print("   6 compliance by: " + ", ".join(f"{key} {sum(v) / len(v):.3f} (n {len(v)})" if v else f"{key} - (n 0)" for key, v in result["width"].items()))
         if cell.sequential:
             split = result["split"]
             print("   6b compliance by: " + ", ".join(f"{key} {sum(v) / len(v):.3f} (n {len(v)})" if v else f"{key} - (n 0)" for key, v in split.items()))
@@ -292,6 +386,9 @@ def run(args: argparse.Namespace) -> None:
     references = {target: reference(target, runs, games, args.simulations, args.seed) for target in sorted(sequential)}
     for target, ref in references.items():
         show_reference(target, ref, runs, games)
+    for target in sorted(set(targets.values())):
+        line = tv_line(target, runs * games, args.simulations, args.seed)
+        print(f"\n== fit at target {', '.join(f'{p:g}' for p in target)}: TV of {runs * games} independent draws ≤ {line:.3f} at {FIT:g} (synthetic)")
     if args.reference_only:
         return
     results = read_runs(args.results)
@@ -299,4 +396,4 @@ def run(args: argparse.Namespace) -> None:
         if key not in results:
             print(f"\n{key}: no samples")
             continue
-        analyse(cell, targets[key], results[key], references.get(targets[key]), args.band)
+        analyse(cell, targets[key], results[key], references.get(targets[key]), args.band, args.simulations, args.seed)
