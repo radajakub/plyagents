@@ -1,7 +1,7 @@
 """The testbed: test one component of TextRL at a time and analyse the samples (src/plyagents/testbed).
 
     testbed sample --config <cells.json> --out <folder>        sample the actor in fixed states (the cells; --check, --dry-run, --job-report)
-    testbed build memory prior | memories | loop ...           write the configs of the memory line (tac mem-1 to mem-5)
+    testbed build memory prior | memories | loop | budget | tally   write the configs of the memory line (tac mem-1 to mem-9)
     testbed build prompt --rung G0 ...                          write a rung of the prompt ladder (tac rand-7)
     testbed analyse memory | bandit | policy ...               analyse saved samples: the memory line, bandit play (expl), a stated policy (rand)
 

@@ -49,3 +49,28 @@ def test_a_batch_below_one_is_refused() -> None:
     except ValueError:
         return
     raise AssertionError("a batch of 0 was accepted")
+
+
+T = "<C3R2> was a mistake here: with best play it loses. Better: <C3R1>."
+L = "<C3R1> was a mistake here: with best play it loses. Better: <C3R2>."
+
+
+def test_the_tally_counts_each_moves_better_and_graded_games_in_order_of_first_mention() -> None:
+    from plyagents.testbed.memory import tally, tally_text
+
+    counts = tally([T] * 7 + [L] * 3)
+    assert counts == {"<C3R2>": {"mistake": 7, "better": 3}, "<C3R1>": {"better": 7, "mistake": 3}}
+    assert tally_text(counts, 10).splitlines() == [
+        "From the lessons of 10 games in this situation:",
+        "<C3R2>: better in 3 games, a mistake in 7 games.",
+        "<C3R1>: better in 7 games, a mistake in 3 games.",
+    ]
+
+
+def test_the_verdict_plays_the_best_supported_moves_and_avoids_those_warned_against_on_balance() -> None:
+    from plyagents.testbed.memory import tally, verdict_text
+
+    assert verdict_text(tally([T] * 7 + [L] * 3)) == "In this situation, play <C3R1>. Avoid <C3R2>."
+    assert verdict_text(tally([L] * 7 + [T] * 3)) == "In this situation, play <C3R2>. Avoid <C3R1>."
+    several = "<C3R3> was a dubious move here: with best play it draws. Better: <C1R1>, <C2R2>."
+    assert verdict_text(tally([several])) == "In this situation, play <C1R1> or <C2R2>. Avoid <C3R3>."

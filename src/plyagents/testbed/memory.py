@@ -333,6 +333,91 @@ def budget(args: argparse.Namespace) -> None:
     print(f"{len(states)} states, arms {list(args.arms)}, sequences {list(args.sequences)}, {args.samples} samples each; wrote {args.out}")
 
 
+# a lesson of the mem-4 lines: the graded move, its grade, and the moves it names as better
+LESSON = re.compile(r"^(<[^>]+>) was a (mistake|dubious move) here: [^.]*\. Better: (.+)\.$")
+
+# the formats of the tally pass (mem-9): the lessons appended (as the code Apply writes them), their tally per move, the move the tally supports,
+# or both
+FORMATS = ("lines", "tally", "verdict", "tally+verdict")
+
+
+def tally(lessons: list[str]) -> dict[str, dict[str, int]]:
+    # per move, in order of first mention: the games in which a lesson named it better, and in which a lesson graded it (by grade)
+    counts: dict[str, dict[str, int]] = {}
+    for lesson in lessons:
+        match = LESSON.match(lesson)
+        if match is None:
+            raise SystemExit(f"not a lesson of the mem-4 form: {lesson!r}")
+        graded, grade, better = match.group(1), match.group(2), re.findall(r"<[^>]+>", match.group(3))
+        counts.setdefault(graded, {}).setdefault(grade, 0)
+        counts[graded][grade] += 1
+        for move in better:
+            counts.setdefault(move, {}).setdefault("better", 0)
+            counts[move]["better"] += 1
+    return counts
+
+
+def tally_text(counts: dict[str, dict[str, int]], games: int) -> str:
+    # one line per move: "<C3R1>: better in 7 games, a mistake in 3 games."
+    def games_text(n: int) -> str:
+        return f"{n} game" if n == 1 else f"{n} games"
+
+    lines = [f"From the lessons of {games_text(games)} in this situation:"]
+    for move, by_kind in counts.items():
+        parts = [f"better in {games_text(by_kind['better'])}"] if by_kind.get("better") else []
+        parts += [f"a {grade} in {games_text(n)}" for grade, n in by_kind.items() if grade != "better"]
+        lines.append(f"{move}: {', '.join(parts)}.")
+    return "\n".join(lines)
+
+
+def verdict_text(counts: dict[str, dict[str, int]]) -> str:
+    # the moves the lessons support most (better minus graded), and those they warn against on balance
+    net = {move: by_kind.get("better", 0) - sum(n for grade, n in by_kind.items() if grade != "better") for move, by_kind in counts.items()}
+    top = max(net.values())
+    play = [move for move, value in net.items() if value == top]
+    avoid = [move for move, value in net.items() if value < 0]
+    text = f"In this situation, play {' or '.join(play)}."
+    return text + (f" Avoid {' and '.join(avoid)}." if avoid else "")
+
+
+def entry_for(fmt: str, lessons: list[str]) -> str:
+    counts = tally(lessons)
+    return {
+        "lines": SEPARATOR.join(lessons),
+        "tally": tally_text(counts, len(lessons)),
+        "verdict": verdict_text(counts),
+        "tally+verdict": verdict_text(counts) + "\n" + tally_text(counts, len(lessons)),
+    }[fmt]
+
+
+def tally_pass(args: argparse.Namespace) -> None:
+    # the tally pass (mem-9): per state of the mem-4 config, the entry the lessons of each sequence give in each format, written by code (synthetic
+    # notes); named as the budget pass's memories, so testbed analyse memory reports D per format
+    prior_config = json.loads(args.prior.read_text())
+    chains_config = json.loads(args.lines_from.read_text())
+    states: dict[str, dict[str, Any]] = {}
+    for name, spec in chains_config["states"].items():
+        lines = {"T": spec["memories"]["chainT"]["notes"], "L": spec["memories"]["chainL"]["notes"]}
+        a, b = spec["memories"]["chainT"]["a"], spec["memories"]["chainT"]["b"]
+        memories_spec: dict[str, Any] = {}
+        for fmt in args.formats:
+            for text in args.sequences:
+                lessons = [lines[kind] for kind in sequence(text)]
+                memories_spec[f"budget_{fmt}_{text}"] = {
+                    "notes": entry_for(fmt, lessons),
+                    "levels": [LEVEL],
+                    "arm": fmt,
+                    "chain": sequence(text),
+                    "lessons": lessons,
+                    "a": a,
+                    "b": b,
+                }
+        states[name] = {"game": spec["game"], "actions": spec["actions"], "class": spec["class"], "memories": memories_spec}
+    meta = {"pass": "tally", "prior": str(args.prior), "lines_from": str(args.lines_from), "formats": list(args.formats), "sequences": list(args.sequences)}
+    args.out.write_text(json.dumps(config(states, args.samples, args.first_seed, meta, prior_config["actor"]), indent=1) + "\n")
+    print(f"{len(states)} states, formats {list(args.formats)}, sequences {list(args.sequences)}, {args.samples} samples each; wrote {args.out}")
+
+
 def analyse(args: argparse.Namespace) -> None:
     # several memory passes on the same states (mem-1 and mem-1b) are read together, the cells of a state joined by its name
     if len(args.config) != len(args.results):
@@ -518,8 +603,9 @@ def budgets(
         whole = {kind: [] for kind in "TL"}
         for name in here:
             setup = specs[(name, memory)]
-            lessons = dict(zip(setup["chain"], setup["writes"]["lessons"]))
-            lines = setup.get("entry", "").split(SEPARATOR)
+            # the lessons of a built entry (budget pass) or of synthetic notes (tally pass, mem-9), and the entry the actor saw
+            lessons = dict(zip(setup["chain"], (setup["writes"] if "writes" in setup else setup)["lessons"]))
+            lines = setup.get("entry", setup.get("notes", "")).split(SEPARATOR)
             for kind, text in lessons.items():
                 whole[kind].append(sum(line == text for line in lines))
         held = ", ".join(f"{kind} {np.mean(values):.1f}" for kind, values in whole.items() if values)
@@ -539,7 +625,7 @@ def budgets(
 
 
 def build_arguments(commands: argparse._SubParsersAction) -> None:
-    # testbed build memory prior | memories | loop
+    # testbed build memory prior | memories | loop | budget | tally
     one = commands.add_parser("prior", help="write the prior pass's config")
     one.add_argument("--game", default="tic_tac_toe:")
     one.add_argument("--per-stratum", type=int, default=20)
@@ -582,6 +668,15 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     five.add_argument("--first-seed", type=int, default=6000)
     five.add_argument("--out", type=Path, required=True)
     five.set_defaults(run=budget)
+    six = commands.add_parser("tally", help="write the tally pass's config (mem-9): the lessons' entry in each format, by code")
+    six.add_argument("--prior", type=Path, required=True, help="the prior pass's config (for its actor)")
+    six.add_argument("--lines-from", type=Path, required=True, help="the mem-4 config: its states, T and L lines, a and b")
+    six.add_argument("--formats", nargs="+", choices=FORMATS, default=list(FORMATS))
+    six.add_argument("--sequences", nargs="+", default=["T10", "T7L3", "L7T3"])
+    six.add_argument("--samples", type=int, default=10)
+    six.add_argument("--first-seed", type=int, default=11000)
+    six.add_argument("--out", type=Path, required=True)
+    six.set_defaults(run=tally_pass)
 
 
 def analyse_arguments(parser: argparse.ArgumentParser) -> None:
