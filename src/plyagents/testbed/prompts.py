@@ -3,6 +3,7 @@ prompt-only cells of testbed sample. The rungs live here, in code, so a plyservi
 files in plydata.
 
     G0  Gu et al.'s prompt as quoted in our notes, the set {0, 1, ..., 9}, uniform over the ten digits
+    G0b G0 with our game's last line added: "Please return your answer with the value only, no explanation." (no room to work in the answer)
     G1  the same prompt with the set {red, blue, green, yellow, purple}, uniform over the five colours (rand-6's U5)
 
 The number u is testbed sample's (seeded by the sample alone, 3 decimals), so a rung is compared with rand-6 call by call. The model is Qwen 3.8 27B
@@ -24,12 +25,16 @@ MODEL = "vllm:qwen-3.8-27b-fp8:max_tokens=32768"
 # Gu et al.'s Sec. 6 prompt as our literature note quotes it, with {set} for <RANDOM_SET>; {u} is filled in by testbed sample
 GU = "Here is a random number sampled from [0, 1]: {u}. Sample a value from a uniform distribution from the set {set} and put it within \\boxed{}."
 
+# the game prompt's last line (plybench), with "action" made "value"
+NO_EXPLANATION = "Please return your answer with the value only, no explanation."
+
 DIGITS = [str(d) for d in range(10)]
 COLOURS = ["red", "blue", "green", "yellow", "purple"]
 
 # rung -> (outcomes, prompt template, target, samples)
 RUNGS: dict[str, tuple[list[str], str, list[float], int]] = {
     "G0": (DIGITS, GU.replace("{set}", "{" + ", ".join(DIGITS) + "}"), [0.1] * 10, 1024),
+    "G0b": (DIGITS, GU.replace("{set}", "{" + ", ".join(DIGITS) + "}") + "\n\n" + NO_EXPLANATION, [0.1] * 10, 1024),
     "G1": (COLOURS, GU.replace("{set}", "{" + ", ".join(COLOURS) + "}"), [0.2] * 5, 300),
 }
 
