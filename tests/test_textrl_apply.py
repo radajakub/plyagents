@@ -219,3 +219,25 @@ def test_the_purpose_prompt_tells_both_llm_applies_what_the_notes_are_for_and_na
         assert not any(word in system.lower() for word in ("count", "how many", "often", "majority", "repeat", "merge", "conflict", "newest", "latest", "wrong"))
     with pytest.raises(ValueError, match="not written for reduce=mean"):
         APPLIES.config("compress[model=metacentrum:gpt-oss-120b,reduce=mean,prompt=purpose]")
+
+
+def test_the_strength_prompt_is_the_purpose_and_the_meaning_of_an_update_with_no_method(stub_calls, services):
+    # prompt=strength (mem-10): the purpose text and one sentence on what a lesson does to the advice (agreement strengthens, contradiction weakens);
+    # no counting and no form named, for both LLM Applies; rewrite's user message is purpose's
+    from plyagents.textrl.apply.compress import STRENGTH
+
+    for kind in ("compress", "rewrite"):
+        assert APPLIES.config(f"{kind}[model=metacentrum:gpt-oss-120b,prompt=strength]").to_string() == f"{kind}[model=metacentrum:gpt-oss-120b,prompt=strength]"
+    systems, users = {}, {}
+    for name, prompt in (("purpose", ApplyPrompt.PURPOSE), ("strength", ApplyPrompt.STRENGTH)):
+        calls, _, shortened = stub_calls(["kept"])
+        _write(CompressApply(MODEL, prompt=prompt), KeyedMemory({"z": Entry("x" * 40)}), [("z", "one")], calls)
+        calls, _, rewritten = stub_calls(["new notes"])
+        _write(RewriteApply(MODEL, prompt), KeyedMemory({"z": Entry("old")}), [("z", "one")], calls)
+        systems[name] = (shortened[0].system_message, rewritten[0].system_message)
+        users[name] = rewritten[0].prompt_message
+    assert users["strength"] == users["purpose"]
+    for purpose, strength in zip(systems["purpose"], systems["strength"], strict=True):
+        assert strength.replace(f" {STRENGTH}", "") == purpose
+    assert "stronger" in STRENGTH and "weaker" in STRENGTH and "not replace it" in STRENGTH
+    assert not any(word in STRENGTH.lower() for word in ("count", "how many", "number", "majority", "times", "tally"))
