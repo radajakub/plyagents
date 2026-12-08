@@ -50,6 +50,15 @@ class Writes:
 
 
 @dataclass(frozen=True)
+class Prompt:
+    # a prompt-only cell (a state's "prompt", tac rand-7): no game and no player; the level's "prompt" template, with {u}, is sent as it is to the
+    # config's "model" (plyllm), and the last \boxed{...} of the answer is read as one of the outcomes
+    template: str
+    outcomes: tuple[str, ...]
+    model: str
+
+
+@dataclass(frozen=True)
 class Cell:
     state: str
     memory: str
@@ -77,6 +86,8 @@ class Cell:
     loop: Loop | None = None
     # an entry built by an Apply from lessons (the memory's "writes"), once per cell before its samples; None: no writes
     writes: Writes | None = None
+    # a prompt-only cell: the prompt in place of the game and the player; None: a game cell
+    prompt: Prompt | None = None
 
     @property
     def plays(self) -> bool:
@@ -104,6 +115,13 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
     cells = []
     schedule = tuple((int(entry["from"]), tuple(float(x) for x in entry["p"])) for entry in config["schedule"]) if "schedule" in config else None
     for state, spec in config["states"].items():
+        if "prompt" in spec:
+            # a prompt-only state: its levels' templates sent to the config's model; no memory, no player
+            outcomes = tuple(str(outcome) for outcome in spec["prompt"]["outcomes"])
+            for level in spec["levels"]:
+                template = config["levels"][level]["prompt"]
+                cells.append(Cell(state, "M0", level, "", (), config["model"], None, system=config.get("system"), prompt=Prompt(template, outcomes, config["model"])))
+            continue
         for memory, setup in spec["memories"].items():
             checkpoint = Path(setup["checkpoint"]) if setup.get("checkpoint") else None
             if checkpoint is not None and setup.get("notes") is not None:

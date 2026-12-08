@@ -33,6 +33,11 @@ lesson given for it, or with probability p one of its lies (drawn from the state
 sample k is the lessons earned by samples 1..k-1 of its replicate, appended as the code Apply with no budget writes them (one per line). Each sample
 records the entry it saw and the lesson it earned.
 
+A state {"prompt": {"outcomes": ["0", "1", ...]}, "levels": [...]} in place of a game is prompt-only (tac rand-7): each of its levels holds a "prompt"
+template, sent as it is with {u} filled in (no game, no player, no memory) to the config's "model" (plyllm, e.g. vllm:qwen-3.8-27b-fp8:max_tokens=4096)
+with the config's "system" (empty by default), seeded by the sample; the last \\boxed{...} of the answer is read as one of the outcomes, anything else is
+a failed move. Its samples have the fields of a move ("legal" the outcomes, "action", "u", "failure"), so the analyses read them as any other cell's.
+
 Each sample is saved as its own file, <out>/<state>_<memory>_<level>/sample_<k>.json (replicate_<r>/sample_<k>.json with replicates) (the action, the context and the guidance shown, the prompt,
 the reasoning and the output; for a failed move why it failed, the finish reason and whether the answer was cut at the output limit; the tokens and the
 LLM seed), and a saved sample is not asked again, so a stopped run continues. A cut answer is a failed move like any other, not asked again. A plyservice scripts job: --check --json prints
@@ -70,7 +75,7 @@ from plybench.core.interface import InterfaceAction, InterfaceObservation
 from plybench.report import Item, Report, ReportFile, estimate, replicate_series
 from plybench.trackers.step_data import StepData
 from plybench.utils.seed import derive_seed
-from plyllm import LLM, LLMResponse, LLMTokens
+from plyllm import LLM, LLMCallError, LLMMessage, LLMResponse, LLMTokens, ModelConfig
 from plyllm.response import OutputText
 
 from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_presses, loop_entry, read_cells, sample_path
@@ -129,7 +134,62 @@ def situation(
     return engine, player, observation, legal, info
 
 
+def render(cell: Cell, draw: Draw) -> str:
+    # a prompt cell's text for the sample: {u} replaced, nothing else (the template may hold other braces, e.g. \boxed{})
+    assert cell.prompt is not None
+    return cell.prompt.template.replace("{u}", f"{uniform(draw):.3f}")
+
+
+def boxed(text: str, outcomes: tuple[str, ...]) -> str | None:
+    # the last \boxed{...} of the answer, if it is one of the outcomes (spaces, case and a \text{...} around it ignored); None otherwise
+    found = re.findall(r"\\boxed\{((?:[^{}]|\{[^{}]*\})*)\}", text)
+    if not found:
+        return None
+    value = re.sub(r"\\text\{([^{}]*)\}", r"\1", found[-1]).strip().lower()
+    return next((outcome for outcome in outcomes if outcome.lower() == value), None)
+
+
+async def prompt_once(llm: LLM, cell: Cell, draw: Draw) -> dict[str, Any]:
+    # a prompt cell's sample: the rendered template to the model through plyllm, seeded by the sample; the answer read as an outcome
+    assert cell.prompt is not None
+    model, prompt = ModelConfig.from_string(cell.prompt.model), render(cell, draw)
+    system, messages = LLMMessage.system(cell.system or ""), [LLMMessage.user(prompt)]
+    seed = derive_seed(draw.seed_index, "prompt")
+    try:
+        response, failure = await llm.generate(model, system, messages, seed=seed), None
+    except LLMCallError as error:
+        if error.response is None:
+            raise
+        response, failure = error.response, error.kind.value
+    action = boxed(response.output_text, cell.prompt.outcomes) if failure is None else None
+    return {
+        "cell": cell.name,
+        "sample": draw.sample,
+        "replicate": draw.replicate,
+        "spec": cell.prompt.model,
+        "prompt": prompt,
+        "system": cell.system,
+        "game": draw.game,
+        "u": uniform(draw) if uses_uniform(cell) else None,
+        "legal": list(cell.prompt.outcomes),
+        "action": action,
+        "outcome": None,
+        # no \boxed{} with an outcome in the answer is a failed move, as an illegal move is for the actor
+        "failure": failure or (None if action is not None else "unparseable"),
+        "finish_reason": response.finish_reason,
+        "truncated": response.finish_reason in ("length", "max_tokens"),
+        "input_tokens": response.tokens.input_tokens,
+        "output_tokens": response.tokens.output_tokens,
+        "reasoning_tokens": response.tokens.reasoning_tokens,
+        "llm_seed": seed,
+        "output": response.output_text,
+        "reasoning": "\n".join(response.reasoning),
+    }
+
+
 async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None, entry: str | None = None) -> dict[str, Any]:
+    if cell.prompt is not None:
+        return await prompt_once(op.llm, cell, draw)
     engine, player, observation, legal, info = situation(op, cell, draw, earlier, entry)
     output = await player(engine.game, observation, legal)
     record = StepData.from_output(output, **(output.data or {})).to_dict()
@@ -167,6 +227,12 @@ async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press]
 
 def problems_of(op: PlyBench, cell: Cell) -> list[str]:
     # what would make the cell measure something else than it says: a memory that does not reach the state, or counts that are not there
+    if cell.prompt is not None:
+        try:
+            ModelConfig.from_string(cell.prompt.model)
+        except ValueError as error:
+            return [f"{cell.name}: model: {error}"]
+        return [] if "\\boxed" in cell.prompt.template else [f"{cell.name}: the prompt asks for no \\boxed{{}} answer"]
     if cell.checkpoint is not None and not (cell.checkpoint / "state.json").exists():
         return [f"{cell.name}: no checkpoint at {cell.checkpoint}"]
     try:
@@ -201,6 +267,12 @@ class _EchoLLM:
 
     async def generate(self, model_config, system, messages, output_schema=None, seed=None):
         prompt = messages[-1].content
+        if "\\boxed" in prompt:
+            # a prompt cell: kept, answered with nothing to read
+            self.prompts.append(prompt)
+            return LLMResponse(
+                provider=model_config.provider, model_string="echo", tokens=LLMTokens(input_tokens=0, output_tokens=0), items=[OutputText(["echo"])], output_text="echo"
+            )
         if "legal moves are:" not in prompt:
             # an LLM Apply's call: the notes back unchanged, so the entry shows what reaches the actor without a model
             text = prompt.split("Notes:\n", 1)[-1]
@@ -378,7 +450,9 @@ async def run(args: argparse.Namespace) -> None:
 
     if args.check:
         problems = [problem for cell in cells for problem in problems_of(op, cell)]
-        models = sorted({model.to_string() for cell in cells for model in op.registry.player_config(cell.spec).params.models()})
+        models = sorted({model.to_string() for cell in cells if cell.prompt is None for model in op.registry.player_config(cell.spec).params.models()})
+        # a prompt cell's model is its own
+        models = sorted(set(models) | {ModelConfig.from_string(cell.prompt.model).to_string() for cell in cells if cell.prompt is not None})
         # an LLM Apply's model too: its calls build the entries
         models = sorted(set(models) | {model for cell in cells if cell.writes is not None for model in [apply_model(cell.writes)] if model is not None})
         plan_json = {"planned": len(planned), "remaining": len(left), "unit": "samples", "models": models, "outputs": [str(args.out)]}
@@ -400,9 +474,10 @@ async def run(args: argparse.Namespace) -> None:
             built = await build_entry(cast(LLM, echo), cell, cell.writes, args.out, save=False) if cell.writes is not None else None
             for sample in range(3 if cell.sequential else 1):
                 entry = built if cell.writes is not None else SEPARATOR.join(earned) or None
-                saved = await sample_once(op, cell, Draw(0, sample, samples, replicates, first), earlier, entry)
+                draw = Draw(0, sample, samples, replicates, first)
+                saved = await (prompt_once(cast(LLM, echo), cell, draw) if cell.prompt is not None else sample_once(op, cell, draw, earlier, entry))
                 earlier.append((saved["action"], saved["outcome"]))
-                if saved["loop"] is not None and saved["loop"]["earned"] is not None:
+                if saved.get("loop") is not None and saved["loop"]["earned"] is not None:
                     earned.append(saved["loop"]["earned"])
             print(f"\n== {cell.name}\n{echo.prompts[-1]}")
         return

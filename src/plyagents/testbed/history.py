@@ -98,6 +98,8 @@ def uniform(draw: Draw) -> float:
 
 
 def uses_uniform(cell: Cell) -> bool:
+    if cell.prompt is not None:
+        return "{u}" in cell.prompt.template
     return cell.info is not None and any("{u}" in text for text in cell.info if text is not None)
 
 
