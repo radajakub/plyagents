@@ -15,8 +15,9 @@ from plyagents.textrl.schedulers.build import SCHEDULERS
 from plyagents.textrl.utils.calls import Calls
 
 # the Apply component: an entry built from a list of lessons by an Apply of TextRL, written one after another into an empty entry as training writes
-# them (each write's step from the scheduler, within the budget), once per cell before its samples. The entry, each write and the calls of an LLM
-# Apply (seeded by the cell and the write) are saved beside the samples (<cell>/entry.json), so a run that continues samples the same entry
+# them (each write's step from the scheduler, within the budget; with a batch, that many lessons per write), once per cell before its samples. The
+# entry, each write and the calls of an LLM Apply (seeded by the cell and the write) are saved beside the samples (<cell>/entry.json), so a run that
+# continues samples the same entry
 
 
 def entry_path(out: Path, cell: Cell) -> Path:
@@ -41,15 +42,17 @@ async def build_entry(llm: LLM, cell: Cell, writes: Writes, out: Path, save: boo
     apply = APPLIES.build(APPLIES.config(writes.apply), services)
     scheduler = SCHEDULERS.build(SCHEDULERS.config(writes.scheduler), services)
     entry, records = "", []
-    for index, lesson in enumerate(writes.lessons):
+    for index, start in enumerate(range(0, len(writes.lessons), writes.batch)):
+        # one write per batch: its lessons together (the last batch may be shorter); the lessons already written are the ones the notes summarize
+        batch = writes.lessons[start : start + writes.batch]
         recorded: list[LLMCall] = []
         calls = Calls(llm, derive_seed(cell.name, "apply", index), recorded.append)
         alpha = scheduler.share(index, index, 1)
-        written = await apply.merge(cell.name, entry, (lesson,), alpha, writes.budget, calls, "apply", (index + 1,), index)
-        records.append(
-            {"old": entry, "lesson": lesson, "alpha": alpha, "kept": written.compressed, "new": written.new, "cut": written.cut, "changed": written.changed}
-            | {"calls": [call.to_dict() for call in recorded]}
-        )
+        steps = tuple(range(start + 1, start + len(batch) + 1))
+        written = await apply.merge(cell.name, entry, batch, alpha, writes.budget, calls, "apply", steps, start)
+        record = {"old": entry} | ({"lesson": batch[0]} if writes.batch == 1 else {"lessons": list(batch)})
+        record |= {"alpha": alpha, "kept": written.compressed, "new": written.new, "cut": written.cut, "changed": written.changed}
+        records.append(record | {"calls": [call.to_dict() for call in recorded]})
         entry = written.new
     if save:
         path.parent.mkdir(parents=True, exist_ok=True)

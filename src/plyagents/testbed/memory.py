@@ -310,6 +310,8 @@ def budget(args: argparse.Namespace) -> None:
         a, b = spec["memories"]["chainT"]["a"], spec["memories"]["chainT"]["b"]
         memories_spec: dict[str, Any] = {}
         for arm in args.arms:
+            # an arm may end in @k: its Apply takes k lessons in one write (mem-7), e.g. rewrite+purpose@5 or rewrite+purpose:500@5
+            arm, _, batch = arm.partition("@")
             kind, _, size = arm.partition(":")
             # an LLM Apply may carry its prompt after a +, e.g. rewrite+purpose:500 (mem-6c)
             base, _, prompt = kind.partition("+")
@@ -318,10 +320,12 @@ def budget(args: argparse.Namespace) -> None:
             model = f"model={args.compress_model}" + (f",prompt={prompt}" if prompt else "")
             apply = {"none": "truncate", "truncate": "truncate", "compress": f"compress[{model}]", "rewrite": f"rewrite[{model}]"}[base]
             budget_size = int(size) if size else None
+            # the name and the arm keep their form without a batch, so the configs before mem-7 rebuild unchanged
+            tag = f"{kind}{size}" + (f"@{batch}" if batch else "")
             for text in args.sequences:
                 lessons = [lines[kind_of] for kind_of in sequence(text)]
-                writes = {"lessons": lessons, "apply": apply, "budget": budget_size, "scheduler": args.scheduler}
-                memories_spec[f"budget_{kind}{size}_{text}"] = {"writes": writes, "levels": [LEVEL], "arm": f"{kind}{size}", "chain": sequence(text), "a": a, "b": b}
+                writes = {"lessons": lessons, "apply": apply, "budget": budget_size, "scheduler": args.scheduler} | ({"batch": int(batch)} if batch else {})
+                memories_spec[f"budget_{tag}_{text}"] = {"writes": writes, "levels": [LEVEL], "arm": tag, "chain": sequence(text), "a": a, "b": b}
         states[name] = {"game": spec["game"], "actions": spec["actions"], "class": spec["class"], "memories": memories_spec}
     meta = {"pass": "budget", "prior": str(args.prior), "lines_from": str(args.lines_from), "arms": list(args.arms), "sequences": list(args.sequences)}
     meta |= {"scheduler": args.scheduler, "compress_model": args.compress_model}
@@ -570,7 +574,7 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     five = commands.add_parser("budget", help="write the budget pass's config (mem-6)")
     five.add_argument("--prior", type=Path, required=True, help="the prior pass's config (for its actor)")
     five.add_argument("--lines-from", type=Path, required=True, help="the mem-4 config: its states, T and L lines, a and b")
-    five.add_argument("--arms", nargs="+", default=["none", "truncate:200", "truncate:500", "compress:200", "compress:500"], help="Apply:budget, or none")
+    five.add_argument("--arms", nargs="+", default=["none", "truncate:200", "truncate:500", "compress:200", "compress:500"], help="Apply[+prompt][:budget][@batch], or none")
     five.add_argument("--sequences", nargs="+", default=["T10", "T7L3", "L7T3"])
     five.add_argument("--scheduler", default="constant[beta=0.25]", help="the step of each write, as in training (default the actor's default)")
     five.add_argument("--compress-model", default="gemini:gemini-3.5-flash-lite[thinking_enabled=True]", help="the model of the LLM Apply (compress, rewrite; default the actor's)")

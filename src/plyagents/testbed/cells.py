@@ -35,18 +35,24 @@ class Loop:
 class Writes:
     # an entry built from lessons by an Apply of TextRL (the memory's "writes"): the lessons in the order they are written into an empty entry, the
     # Apply as in a config (truncate, compress[model=...], rewrite[model=...]), the budget B in characters (None: appended only) and the scheduler
-    # that gives each write its step
+    # that gives each write its step; batch: the lessons the Apply takes in one write (the memory's "batch", mem-7; 1: one lesson per write)
     lessons: tuple[str, ...]
     apply: str
     budget: int | None
     scheduler: str
+    batch: int = 1
 
     @classmethod
     def from_config(cls, setup: dict[str, Any]) -> Writes:
-        return cls(tuple(setup["lessons"]), setup["apply"], setup.get("budget"), setup.get("scheduler", "constant[beta=0.25]"))
+        batch = int(setup.get("batch", 1))
+        if batch < 1:
+            raise ValueError(f"a batch of {batch} lessons; give at least 1")
+        return cls(tuple(setup["lessons"]), setup["apply"], setup.get("budget"), setup.get("scheduler", "constant[beta=0.25]"), batch)
 
     def settings(self) -> dict[str, Any]:
-        return {"lessons": list(self.lessons), "apply": self.apply, "budget": self.budget, "scheduler": self.scheduler}
+        # the batch only when it is not 1, so an entry saved before batches (one lesson per write) is still read back
+        settings = {"lessons": list(self.lessons), "apply": self.apply, "budget": self.budget, "scheduler": self.scheduler}
+        return settings | ({"batch": self.batch} if self.batch != 1 else {})
 
 
 @dataclass(frozen=True)
