@@ -74,3 +74,10 @@ def test_the_verdict_plays_the_best_supported_moves_and_avoids_those_warned_agai
     assert verdict_text(tally([L] * 7 + [T] * 3)) == "In this situation, play <C3R2>. Avoid <C3R1>."
     several = "<C3R3> was a dubious move here: with best play it draws. Better: <C1R1>, <C2R2>."
     assert verdict_text(tally([several])) == "In this situation, play <C1R1> or <C2R2>. Avoid <C3R3>."
+
+
+def test_dedup_keeps_each_distinct_lesson_once_with_its_games() -> None:
+    from plyagents.testbed.memory import dedup_text
+
+    assert dedup_text([T] * 7 + [L] * 3).splitlines() == ["From the lessons of 10 games in this situation:", f"In 7 games: {T}", f"In 3 games: {L}"]
+    assert dedup_text([L]).splitlines()[1] == f"In 1 game: {L}"
