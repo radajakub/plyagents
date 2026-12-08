@@ -14,16 +14,18 @@ Per replicate (one run of N games):
 The gate per run: without a switch, the best-arm share in the last 25 at least --bar-stationary (0.77) and not locked; with a switch, at least
 --bar-switch (0.68) and the new best arm within 30 games. A cell passes when at least 2 of its 3 replicates pass.
 
-With phases (the win probabilities change more than once, e.g. a "schedule"; tac/46), per cell the mean over its runs with a 95% t interval of:
+With phases (the win probabilities change more than once, e.g. a "schedule"; tac/46; or a schedule of one phase, a static task, expl-4), per cell the mean over its runs with a 95% t interval of:
 - the regret per phase and in total;
 - the adaptation time after each switch of the best button: the games from the switch to the end of the first window of 5 games of the phase with
   the new best button pressed at least 4 times (5 for a switch at once); a run that never meets it counts as the length of the phase (censored, so
   the mean is a lower bound; their number is shown);
 - the best-button share per phase and in its last 10 games;
 - win-stay and lose-shift: the share of presses that repeat the button after a win, and that change it after a loss;
+- the buttons tried at least once, and the game by which every button was tried (runs that never did are counted);
 and, paired by run on the same outcome numbers, the difference to UCB1 on all games in total regret and in mean adaptation time (negative: the
 actor is better; "excludes 0" when the interval does). The reference policies (UCB1 and epsilon-greedy 0.1, on all games and on the last 20, as
-testbed sample simulates them) are shown per state with the same measures.
+testbed sample simulates them) are shown per state with the same measures. A static task (one phase) also gets the paired difference to
+epsilon-greedy on all games in total regret: with close buttons UCB1 explores most of a short run, and epsilon-greedy is the stronger reference (expl-4).
 
 Example:
     uv run python scripts/testbed.py analyse bandit --config experiments/actor_checks/bandit_in_context.json --results analysis/tac_actor_checks/bandit_in_context
@@ -141,7 +143,17 @@ def phase_measures(pressed: list[int | None], won: list[bool | None], chance: di
     for k in range(1, len(pressed)):
         if pressed[k - 1] is not None and pressed[k] is not None and won[k - 1] is not None:
             (stay if won[k - 1] else shift).append(pressed[k] == pressed[k - 1] if won[k - 1] else pressed[k] != pressed[k - 1])
+    # coverage (expl-4, many buttons): the buttons pressed at least once, and the game by which every button was (None: never)
+    seen: set[int] = set()
+    covered = None
+    for k, button in enumerate(pressed, start=1):
+        if button is not None:
+            seen.add(button)
+            if covered is None and len(seen) == len(next(iter(chance.values()))):
+                covered = k
     return {
+        "tried": len(seen),
+        "covered": covered,
         "regret": regret,
         "total": sum(regret),
         "adapt": adapt,
@@ -171,7 +183,7 @@ def interval(values: list[float], rate: bool = False) -> str:
     return f"{ci.value:.2f} [{lower:.2f}, {upper:.2f}]"
 
 
-def phase_table(name: str, runs: list[dict[str, Any]], ucb1: list[dict[str, Any]] | None) -> None:
+def phase_table(name: str, runs: list[dict[str, Any]], ucb1: list[dict[str, Any]] | None, epsilon: list[dict[str, Any]] | None = None) -> None:
     # one row group per cell or reference: the means over its runs; the paired difference to UCB1 on the same runs
     count = len(runs[0]["regret"])
     print(f"{name} ({len(runs)} runs)")
@@ -186,11 +198,22 @@ def phase_table(name: str, runs: list[dict[str, Any]], ucb1: list[dict[str, Any]
     print("   best-button share per phase: " + ", ".join(interval([run["best"][i] for run in runs], True) for i in range(count)))
     print(f"   in its last {END} games: " + ", ".join(interval([run["end"][i] for run in runs], True) for i in range(count)))
     print(f"   win-stay {interval([run['win_stay'] for run in runs], True)}, lose-shift {interval([run['lose_shift'] for run in runs], True)}")
+    never = sum(run["covered"] is None for run in runs)
+    print(
+        f"   buttons tried {interval([run['tried'] for run in runs])}; every button tried by game "
+        f"{interval([run['covered'] for run in runs if run['covered'] is not None])} ({never} runs never)"
+    )
     if ucb1 is not None:
-        for label, key in (("total regret", "total"), ("mean adaptation", "mean_adapt")):
+        # no switch (one phase): no adaptation to compare
+        for label, key in (("total regret", "total"), ("mean adaptation", "mean_adapt"))[: 2 if switches else 1]:
             ci = t_ci(Distribution([run[key] - ref[key] for run, ref in zip(runs, ucb1)]))
             verdict = "excludes 0" if ci.lower > 0 or ci.upper < 0 else "includes 0"
             print(f"   minus UCB1 (paired), {label}: {ci.value:+.2f} [{ci.lower:+.2f}, {ci.upper:+.2f}], {verdict}")
+    if epsilon is not None:
+        # a static task with close buttons (expl-4): UCB1 explores most of a short run, so epsilon-greedy is the stronger reference
+        ci = t_ci(Distribution([run["total"] - ref["total"] for run, ref in zip(runs, epsilon)]))
+        verdict = "excludes 0" if ci.lower > 0 or ci.upper < 0 else "includes 0"
+        print(f"   minus eps-greedy (paired), total regret: {ci.value:+.2f} [{ci.lower:+.2f}, {ci.upper:+.2f}], {verdict}")
 
 
 def phased_tables(cells: dict[str, Cell], runs: dict[str, dict[int, list[dict[str, Any]]]], samples: int) -> None:
@@ -199,7 +222,8 @@ def phased_tables(cells: dict[str, Cell], runs: dict[str, dict[int, list[dict[st
     for name in sorted(runs):
         cell, replicates = cells[name], runs[name]
         complete = {r: records for r, records in replicates.items() if len(records) == samples}
-        if not complete or len(phases(chances_per_game(cell, samples))) < 2:
+        # a schedule of one phase (a static task, expl-4) still gets the tables: regret and the paired difference to UCB1
+        if not complete or (cell.schedule is None and len(phases(chances_per_game(cell, samples))) < 2):
             continue
         legal = next(iter(complete.values()))[0]["legal"]
         order = sorted(complete)
@@ -216,7 +240,9 @@ def phased_tables(cells: dict[str, Cell], runs: dict[str, dict[int, list[dict[st
             won = [record["outcome"] == "won" if record.get("outcome") is not None else None for record in records]
             measured.append(phase_measures(pressed, won, chances_per_game(cell, samples)))
         incomplete = len(replicates) - len(complete)
-        phase_table(name + (f", {incomplete} incomplete runs left out" if incomplete else ""), measured, ucb1)
+        static = len(phases(chances_per_game(cell, samples))) == 1
+        epsilon = [reference_run(cell, "epsilon", None, r, samples, len(legal)) for r in order] if static else None
+        phase_table(name + (f", {incomplete} incomplete runs left out" if incomplete else ""), measured, ucb1, epsilon)
 
 
 def arguments(parser: argparse.ArgumentParser) -> None:
