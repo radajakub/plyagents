@@ -7,7 +7,7 @@ requires-python = ">=3.13"
 authors = [{ name = "Jakub Rada", email = "dev.jakubrada@icloud.com" }]
 dependencies = [
     "plybench[api,viz,store]>=5.4.2,<6",
-    "plyllm>=1.7.0,<2",
+    "plyllm>=1.8.0,<2",
 ]
 
 [project.entry-points."plybench.players"]
