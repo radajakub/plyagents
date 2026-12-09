@@ -81,7 +81,7 @@ from pydantic import BaseModel, create_model
 
 from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_presses, loop_entry, read_cells, sample_path
 from plyagents.testbed.history import chances, info_line, play, replay, simulate, uniform, uses_uniform
-from plyagents.testbed.writes import apply_model, build_entry
+from plyagents.testbed.writes import apply_model, build_entry, loop_written_entry, write_loop_lesson
 from plyagents.textrl.actors.llm import LLMActor
 from plyagents.textrl.apply.base import SEPARATOR
 from plyagents.textrl.apply.build import APPLIES
@@ -471,6 +471,9 @@ async def run(args: argparse.Namespace) -> None:
         models = sorted(set(models) | {ModelConfig.from_string(cell.prompt.model).to_string() for cell in cells if cell.prompt is not None})
         # an LLM Apply's model too: its calls build the entries
         models = sorted(set(models) | {model for cell in cells if cell.writes is not None for model in [apply_model(cell.writes)] if model is not None})
+        # the loop's Apply (mem-13), as a Writes of no lessons for apply_model
+        loops = [Writes((), cell.loop.apply, None, cell.loop.scheduler) for cell in cells if cell.loop is not None and cell.loop.apply is not None]
+        models = sorted(set(models) | {model for writes in loops for model in [apply_model(writes)] if model is not None})
         plan_json = {"planned": len(planned), "remaining": len(left), "unit": "samples", "models": models, "outputs": [str(args.out)]}
         print(
             json.dumps(plan_json | {"problems": problems})
@@ -488,12 +491,16 @@ async def run(args: argparse.Namespace) -> None:
             earned: list[str] = []
             # a built entry with the echo (an LLM Apply keeps the notes), not saved
             built = await build_entry(cast(LLM, echo), cell, cell.writes, args.out, save=False) if cell.writes is not None else None
+            # a loop with an Apply (mem-13): each earned lesson written into the entry with the echo
+            written: str | None = None
             for sample in range(3 if cell.sequential else 1):
-                entry = built if cell.writes is not None else SEPARATOR.join(earned) or None
+                entry = built if cell.writes is not None else written if cell.loop is not None and cell.loop.apply is not None else SEPARATOR.join(earned) or None
                 draw = Draw(0, sample, samples, replicates, first)
                 saved = await (prompt_once(cast(LLM, echo), cell, draw) if cell.prompt is not None else sample_once(op, cell, draw, earlier, entry))
                 earlier.append((saved["action"], saved["outcome"]))
                 if saved.get("loop") is not None and saved["loop"]["earned"] is not None:
+                    if cell.loop is not None and cell.loop.apply is not None:
+                        written = (await write_loop_lesson(cast(LLM, echo), cell, draw, entry or "", saved["loop"]["earned"], len(earned)))[0] or None
                     earned.append(saved["loop"]["earned"])
             print(f"\n== {cell.name}\n{echo.prompts[-1]}")
         return
@@ -523,8 +530,17 @@ async def run(args: argparse.Namespace) -> None:
     async def one(cell: Cell, draw: Draw) -> bool:
         nonlocal done, failed
         try:
-            entry = entries[cell.name] if cell.writes is not None else loop_entry(args.out, cell, draw)
+            write = None
+            if cell.writes is not None:
+                entry = entries[cell.name]
+            elif cell.loop is not None and cell.loop.apply is not None:
+                # the loop's Apply writes the lesson the round before earned (mem-13); the write is saved with this sample
+                entry, write = await loop_written_entry(op.llm, args.out, cell, draw)
+            else:
+                entry = loop_entry(args.out, cell, draw)
             saved = await sample_once(op, cell, draw, earlier_presses(args.out, cell, draw), entry)
+            if write is not None:
+                saved["loop"]["write"] = write
         except Exception as error:
             # left unsaved, so a run again asks it again; the run ends with an error once the others are done
             failed += 1

@@ -287,9 +287,18 @@ def loop(args: argparse.Namespace) -> None:
         # the lie against a best move x names a non-best move c with c's grade and result; against a non-best move, it calls it a best move
         lies = {x: [x + without_answer(texts[c])[len(c) :] + f" Better: {c}." for c in others] for x in sorted(best)}
         lies |= {x: [x + good] for x in others}
-        memories_spec = {f"loop{round(p * 100)}": {"loop": {"p": p, "lessons": {x: texts[x] for x in sorted(numbers)}, "lies": lies}, "levels": [LEVEL]} for p in args.p}
+        # an arm: none (the lessons appended by code, mem-5: memory loop<p>) or an LLM Apply with its prompt (mem-13: loop<p>_rewrite+order)
+        memories_spec = {}
+        for arm in args.arms:
+            base, _, prompt = arm.partition("+")
+            apply = {} if arm == "none" else {"apply": f"{base}[model={args.compress_model}" + (f",prompt={prompt}" if prompt else "") + "]", "scheduler": args.scheduler}
+            for p in args.p:
+                setup = {"p": p, "lessons": {x: texts[x] for x in sorted(numbers)}, "lies": lies} | apply
+                memories_spec[f"loop{round(p * 100)}" + ("" if arm == "none" else f"_{arm}")] = {"loop": setup, "levels": [LEVEL]}
         states[name] = {"game": spec["game"], "actions": spec["actions"], "class": spec["class"], "memories": memories_spec}
     meta = {"pass": "loop", "prior": str(args.prior), "states_from": str(args.states_from), "p": list(args.p), "chains": args.chains}
+    # the arms only when an LLM Apply is among them, so the mem-5 config (no arms) rebuilds unchanged
+    meta |= {"arms": list(args.arms), "scheduler": args.scheduler, "compress_model": args.compress_model} if args.arms != ["none"] else {}
     out = config(states, args.rounds, args.first_seed, meta, prior_config["actor"]) | {"replicates": args.chains}
     args.out.write_text(json.dumps(out, indent=1) + "\n")
     print(f"{len(states)} states, p {list(args.p)}, {args.chains} chains of {args.rounds} rounds each; wrote {args.out}")
@@ -560,7 +569,10 @@ def chains(
 def loops(names: list[str], records: dict[tuple[str, str], list[dict[str, Any]]], best: dict[str, set[str]], rng: np.random.Generator) -> None:
     # mem-5: per round, the share of a state's chains that play a best move (mean over states); the last round against 1 - p; lock-in: of the chains
     # that earned a lie before the last round, the share that play no best move in any round after the first lie
-    memories = sorted({memory for _, memory in records if memory.startswith("loop")}, key=lambda memory: int(memory[4:]))
+    # loop<p> (the lessons appended, mem-5) and loop<p>_<arm> (an LLM Apply, mem-13): by p, the appended arm first
+    memories = sorted({memory for _, memory in records if memory.startswith("loop")}, key=lambda memory: (int(memory[4:].split("_")[0]), "_" in memory, memory))
+    # per memory and state, the share of its chains with a best move in each round, for the paired arm differences
+    by_round: dict[str, dict[str, list[float]]] = {}
     for memory in memories:
         here = [name for name in names if (name, memory) in records]
         if not here:
@@ -589,6 +601,21 @@ def loops(names: list[str], records: dict[tuple[str, str], list[dict[str, Any]]]
                     locked += not any(chain[k]["action"] in best[name] for k in sorted(chain) if k > first)
         lock = f"; lock-in {locked} of {lied} chains with a lie ({locked / lied:.2f})" if lied else ""
         print(f"   {'':9} last round minus 1 - p {difference(last, rng)} over {len(here)} states{lock}")
+        by_round[memory] = {
+            name: [
+                sum(chain[r]["action"] in best[name] for chain in by_chain[name].values() if r in chain) / max(1, sum(r in chain for chain in by_chain[name].values()))
+                for r in range(rounds)
+            ]
+            for name in here
+        }
+        base = memory.split("_")[0]
+        if base != memory and base in by_round:
+            # an LLM Apply's arm minus the appended lessons at the same p, paired by state (the arms share the loop's draws and the actor's seeds)
+            both = [name for name in here if name in by_round[base]]
+            half = rounds // 2
+            late = [float(np.mean(by_round[memory][name][half:]) - np.mean(by_round[base][name][half:])) for name in both]
+            final = [by_round[memory][name][-1] - by_round[base][name][-1] for name in both]
+            print(f"   {'':9} minus {base} (paired): rounds {half + 1}-{rounds} {difference(late, rng)}; last round {difference(final, rng)} over {len(both)} states")
 
 
 def budgets(
@@ -670,6 +697,9 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     four.add_argument("--p", type=float, nargs="+", default=[0.0, 0.2, 0.4], help="the probabilities of a lie, one memory each")
     four.add_argument("--rounds", type=int, default=8)
     four.add_argument("--chains", type=int, default=10)
+    four.add_argument("--arms", nargs="+", default=["none"], help="none (the lessons appended, mem-5) or an LLM Apply with its prompt, e.g. rewrite+order (mem-13)")
+    four.add_argument("--scheduler", default="constant[beta=0.5]", help="the step of each write of an LLM Apply")
+    four.add_argument("--compress-model", default="gemini:gemini-3.5-flash-lite[thinking_enabled=True]", help="the model of the LLM Apply")
     four.add_argument("--first-seed", type=int, default=5000)
     four.add_argument("--out", type=Path, required=True)
     four.set_defaults(run=loop)

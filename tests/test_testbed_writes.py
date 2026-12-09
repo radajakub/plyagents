@@ -7,8 +7,9 @@ from typing import cast
 
 from plyllm import LLM
 
-from plyagents.testbed.cells import Cell, Writes
-from plyagents.testbed.writes import build_entry, entry_path
+from plyagents.testbed.cells import Cell, Draw, Loop, Writes, loop_entry, sample_path
+from plyagents.testbed.writes import build_entry, entry_path, loop_written_entry
+from plyagents.textrl.apply.base import SEPARATOR
 
 LESSONS = tuple(f"lesson {n}" for n in range(1, 8))
 
@@ -41,6 +42,31 @@ def test_appended_without_a_budget_the_entry_does_not_depend_on_the_batch(tmp_pa
     entries = {batch: build(tmp_path, batch)["entry"] for batch in (1, 5, 10)}
     assert entries[1] == entries[5] == entries[10] and all(lesson in entries[1] for lesson in LESSONS)
     assert len(build(tmp_path / "again", 10)["writes"]) == 1
+
+
+def test_a_loop_with_the_code_apply_writes_the_entries_that_mem5_joined(tmp_path: Path) -> None:
+    # mem-13: a loop with an Apply writes each earned lesson into the entry the round before saw; with the code Apply (truncate, no budget) that is
+    # mem-5's entry (the earned lessons joined), a failed move earning nothing; each write is returned for the sample
+    loop = Loop(0.0, (), (), "truncate", "constant[beta=0.5]")
+    looped = Cell("s", "M0", "L0", "bandit:", (), "textrl", None, loop=loop)
+    earned = ["lesson 1", None, "lesson 2", "lesson 3"]
+    for k, lesson in enumerate(earned):
+        draw = Draw(0, k, len(earned) + 1)
+        entry, write = asyncio.run(loop_written_entry(cast(LLM, None), tmp_path, looped, draw))
+        assert entry == loop_entry(tmp_path, looped, draw)
+        assert (write is None) == (k == 0 or earned[k - 1] is None)
+        path = sample_path(tmp_path, looped, draw)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"notes": entry, "loop": {"p": 0.0, "earned": lesson, "lie": False}}))
+    last = Draw(0, len(earned), len(earned) + 1)
+    entry, write = asyncio.run(loop_written_entry(cast(LLM, None), tmp_path, looped, last))
+    assert entry == loop_entry(tmp_path, looped, last) == "lesson 1\nlesson 2\nlesson 3".replace("\n", SEPARATOR)
+    assert write is not None and write["old"] == "lesson 1\nlesson 2".replace("\n", SEPARATOR) and write["lesson"] == "lesson 3" and write["calls"] == []
+
+
+def test_a_loop_without_an_apply_reads_as_mem5() -> None:
+    loop = Loop.from_config({"p": 0.2, "lessons": {"<a>": "x"}, "lies": {"<a>": ["y"]}})
+    assert loop.apply is None and loop.p == 0.2
 
 
 def test_a_batch_below_one_is_refused() -> None:

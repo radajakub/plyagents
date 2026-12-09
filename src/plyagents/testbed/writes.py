@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from plybench.common.provenance import provenance
 from plybench.trackers.llm_call import LLMCall
 from plybench.utils.seed import derive_seed
 from plyllm import LLM
 
-from plyagents.testbed.cells import Cell, Writes
+from plyagents.testbed.cells import Cell, Draw, Writes, sample_path
 from plyagents.textrl.apply.build import APPLIES
 from plyagents.textrl.configs.components import Services
 from plyagents.textrl.schedulers.build import SCHEDULERS
@@ -18,6 +19,35 @@ from plyagents.textrl.utils.calls import Calls
 # them (each write's step from the scheduler, within the budget; with a batch, that many lessons per write), once per cell before its samples. The
 # entry, each write and the calls of an LLM Apply (seeded by the cell and the write) are saved beside the samples (<cell>/entry.json), so a run that
 # continues samples the same entry
+
+
+async def write_loop_lesson(llm: LLM, cell: Cell, draw: Draw, old: str, lesson: str, index: int) -> tuple[str, dict[str, Any]]:
+    # one write of the loop's Apply (mem-13): the lesson a move earned into the entry that move saw; index: the writes before it in the chain, for the
+    # step; the calls seeded by the cell, the chain and the round. Returns the new entry and the write's record (as an entry.json write)
+    assert cell.loop is not None and cell.loop.apply is not None
+    services = Services(llm, lambda game: False)
+    apply = APPLIES.build(APPLIES.config(cell.loop.apply), services)
+    scheduler = SCHEDULERS.build(SCHEDULERS.config(cell.loop.scheduler), services)
+    recorded: list[LLMCall] = []
+    calls = Calls(llm, derive_seed(cell.name, draw.replicate, "apply", draw.sample), recorded.append)
+    alpha = scheduler.share(index, index, 1)
+    written = await apply.merge(cell.name, old, (lesson,), alpha, None, calls, "apply", (index + 1,), index)
+    record = {"old": old, "lesson": lesson, "alpha": alpha, "new": written.new, "changed": written.changed, "calls": [call.to_dict() for call in recorded]}
+    return written.new, record
+
+
+async def loop_written_entry(llm: LLM, out: Path, cell: Cell, draw: Draw) -> tuple[str | None, dict[str, Any] | None]:
+    # the entry of a loop sample when the loop has an Apply (mem-13): the lesson the round before earned, written into the entry the round before saw
+    # (both saved with its sample); a failed move earned nothing, so the entry stays. Returns the entry (None: empty) and the write (None: no write)
+    if draw.sample == 0:
+        return None, None
+    records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
+    before = records[-1]
+    if before["loop"]["earned"] is None:
+        return before["notes"], None
+    index = sum(record["loop"]["earned"] is not None for record in records[:-1])
+    entry, write = await write_loop_lesson(llm, cell, draw, before["notes"] or "", before["loop"]["earned"], index)
+    return entry or None, write
 
 
 def entry_path(out: Path, cell: Cell) -> Path:

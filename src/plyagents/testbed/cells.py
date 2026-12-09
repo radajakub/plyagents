@@ -17,10 +17,13 @@ class Loop:
     p: float
     lessons: tuple[tuple[str, str], ...]
     lies: tuple[tuple[str, tuple[str, ...]], ...]
+    apply: str | None = None
+    scheduler: str = "constant[beta=0.5]"
 
     @classmethod
     def from_config(cls, setup: dict[str, Any]) -> Loop:
-        return cls(float(setup["p"]), tuple(setup["lessons"].items()), tuple((move, tuple(texts)) for move, texts in setup["lies"].items()))
+        lies = tuple((move, tuple(texts)) for move, texts in setup["lies"].items())
+        return cls(float(setup["p"]), tuple(setup["lessons"].items()), lies, setup.get("apply"), setup.get("scheduler", "constant[beta=0.5]"))
 
     def earned(self, draw: Draw, state: str, action: str) -> tuple[str, bool]:
         # the lesson the move earns, and whether it is a lie: one uniform number of the sample decides the lie, a second which one; seeded by the state
