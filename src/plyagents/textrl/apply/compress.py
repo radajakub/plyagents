@@ -29,11 +29,15 @@ STRENGTH = (
     " them should make it weaker, not replace it. Keep how strongly each piece of advice is supported, so that the agent can tell well-supported advice"
     " from a one-off lesson."
 )
+# prompt=order (mem-12, Jakub 2026-12-09): strength and that the order of the games carries no evidence, against the recency wording of mem-10 and
+# mem-11 ("though 9 recent games now contradict this"); a meaning, still no method or form
+ORDER = "The order of the games does not matter: a recent lesson is no stronger evidence than an earlier one."
 SYSTEMS = {
     ApplyPrompt.PLAIN: SYSTEM,
     ApplyPrompt.PURPOSE: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} Answer with the shortened notes only.",
     ApplyPrompt.COUNTS: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} {COUNTS} Answer with the shortened notes only.",
     ApplyPrompt.STRENGTH: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} {STRENGTH} Answer with the shortened notes only.",
+    ApplyPrompt.ORDER: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} {STRENGTH} {ORDER} Answer with the shortened notes only.",
 }
 PROMPT = """Shorten these notes to at most {keep} characters.
 
@@ -132,5 +136,6 @@ class CompressApply(Apply):
             ApplyPrompt.PURPOSE: "; told what the notes are for",
             ApplyPrompt.COUNTS: "; told what the notes are for and to count",
             ApplyPrompt.STRENGTH: "; told what the notes are for and that agreement strengthens and contradiction weakens the advice",
+            ApplyPrompt.ORDER: "; told what the notes are for, that agreement strengthens and contradiction weakens the advice, and that order does not matter",
         }[self.prompt]
         return f"compress: {self.model.to_string()} shortens the entry to (1 - alpha) B characters, then the lesson is appended{reduce}"

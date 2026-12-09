@@ -53,11 +53,13 @@ class ReduceType(ExtendedEnum):
 class ApplyPrompt(ExtendedEnum):
     # what an LLM Apply's system message says about the notes: nothing (plain); what they are and what they are for, with no rule on how to shorten
     # or combine them (purpose, mem-6c); or that and an explicit method, a count per move (counts, the mem-6c ablation); or that and what an update
-    # means, agreeing lessons strengthen and contradicting ones weaken the advice, with no method or form (strength, mem-10); a new wording is a new value
+    # means, agreeing lessons strengthen and contradicting ones weaken the advice, with no method or form (strength, mem-10); or that and that the
+    # order of the games carries no evidence (order, mem-12); a new wording is a new value
     PLAIN = "plain"
     PURPOSE = "purpose"
     COUNTS = "counts"
     STRENGTH = "strength"
+    ORDER = "order"
 
 
 class ExploreLevel(ExtendedEnum):

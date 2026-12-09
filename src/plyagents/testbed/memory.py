@@ -621,13 +621,18 @@ def budgets(
                 whole[kind].append(sum(line == text for line in lines))
         held = ", ".join(f"{kind} {np.mean(values):.1f}" for kind, values in whole.items() if values)
         print(f"   {memory:24} best {interval([share(name, memory, best[name]) for name in here], rng)}, b {interval(b_shares, rng)}; whole lines kept: {held}")
+    # the sequences in the config's order; D pairs each sequence that starts with T with its mirror (T and L swapped), e.g. T7L3 - L7T3 (mem-6) or
+    # T21L9 - L21T9 (mem-11)
+    texts = list(dict.fromkeys(memory.split("_", 2)[2] for _, memory in specs if memory.startswith("budget_")))
+    pairs = [(text, mirror) for text in texts if text.startswith("T") and (mirror := text.translate(str.maketrans("TL", "LT"))) in texts]
     for arm in arms:
-        first, second = f"budget_{arm}_T7L3", f"budget_{arm}_L7T3"
-        here = [name for name in names if (name, first) in records and (name, second) in records]
-        if here:
-            paired = [share(name, first, best[name]) - share(name, second, best[name]) for name in here]
-            print(f"   D {arm:12} T7L3 - L7T3 (paired) {difference(paired, rng)} over {len(here)} states")
-        for text in ("T10", "T7L3", "L7T3"):
+        for text, mirror in pairs:
+            first, second = f"budget_{arm}_{text}", f"budget_{arm}_{mirror}"
+            here = [name for name in names if (name, first) in records and (name, second) in records]
+            if here:
+                paired = [share(name, first, best[name]) - share(name, second, best[name]) for name in here]
+                print(f"   D {arm:12} {text} - {mirror} (paired) {difference(paired, rng)} over {len(here)} states")
+        for text in texts:
             this, base = f"budget_{arm}_{text}", f"budget_none_{text}"
             here = [name for name in names if (name, this) in records and (name, base) in records]
             if here and arm != "none":

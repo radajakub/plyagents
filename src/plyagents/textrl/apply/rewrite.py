@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from plyagents.textrl.apply.base import Apply, Shortened, changed
-from plyagents.textrl.apply.compress import COUNTS, PURPOSE, STRENGTH
+from plyagents.textrl.apply.compress import COUNTS, ORDER, PURPOSE, STRENGTH
 from plyagents.textrl.configs.components import ComponentParams
 from plyagents.textrl.configs.model import ModelSpec
 from plyagents.textrl.enums import ApplyPrompt
@@ -13,12 +13,14 @@ from plyagents.textrl.utils.calls import Calls
 from plyagents.textrl.utils.options import read_options
 
 SYSTEM = "You keep the notes an agent has about one situation in a game, and rewrite them with new lessons. Answer with the new notes only."
-# prompt=purpose and prompt=counts (mem-6c), prompt=strength (mem-10): the same text about the notes as compress's, between the role and the answer format
+# prompt=purpose and prompt=counts (mem-6c), prompt=strength (mem-10), prompt=order (mem-12): the same text about the notes as compress's, between the
+# role and the answer format
 SYSTEMS = {
     ApplyPrompt.PLAIN: SYSTEM,
     ApplyPrompt.PURPOSE: f"You keep the notes an agent has about one situation in a game, and rewrite them with new lessons. {PURPOSE} Answer with the new notes only.",
     ApplyPrompt.COUNTS: f"You keep the notes an agent has about one situation in a game, and rewrite them with new lessons. {PURPOSE} {COUNTS} Answer with the new notes only.",
     ApplyPrompt.STRENGTH: f"You keep the notes an agent has about one situation in a game, and rewrite them with new lessons. {PURPOSE} {STRENGTH} Answer with the new notes only.",
+    ApplyPrompt.ORDER: f"You keep the notes an agent has about one situation in a game, and rewrite them with new lessons. {PURPOSE} {STRENGTH} {ORDER} Answer with the new notes only.",
 }
 # no hint on the form of the notes (counts, rules, how to merge): the model finds its own representation within the budget (decided 2026-11-18)
 PROMPT = """Rewrite these notes so that they take in the new {lessons_word}. Change about {percent}% of the notes and keep the rest as it is{limit}.
@@ -94,5 +96,6 @@ class RewriteApply(Apply):
                 ApplyPrompt.PURPOSE: "; told what the notes are for, not the step",
                 ApplyPrompt.COUNTS: "; told what the notes are for and to count, not the step",
                 ApplyPrompt.STRENGTH: "; told what the notes are for and that agreement strengthens and contradiction weakens the advice, not the step",
+                ApplyPrompt.ORDER: "; told what the notes are for, that agreement strengthens and contradiction weakens the advice, and that order does not matter, not the step",
             }[self.prompt]
         )

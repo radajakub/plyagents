@@ -241,3 +241,25 @@ def test_the_strength_prompt_is_the_purpose_and_the_meaning_of_an_update_with_no
         assert strength.replace(f" {STRENGTH}", "") == purpose
     assert "stronger" in STRENGTH and "weaker" in STRENGTH and "not replace it" in STRENGTH
     assert not any(word in STRENGTH.lower() for word in ("count", "how many", "number", "majority", "times", "tally"))
+
+
+def test_the_order_prompt_is_the_strength_prompt_and_that_order_carries_no_evidence(stub_calls, services):
+    # prompt=order (mem-12): strength and one sentence, the order of the games does not matter; for both LLM Applies; rewrite's user message is
+    # purpose's; still no counting and no form named
+    from plyagents.textrl.apply.compress import ORDER
+
+    for kind in ("compress", "rewrite"):
+        assert APPLIES.config(f"{kind}[model=metacentrum:gpt-oss-120b,prompt=order]").to_string() == f"{kind}[model=metacentrum:gpt-oss-120b,prompt=order]"
+    systems, users = {}, {}
+    for name, prompt in (("strength", ApplyPrompt.STRENGTH), ("order", ApplyPrompt.ORDER)):
+        calls, _, shortened = stub_calls(["kept"])
+        _write(CompressApply(MODEL, prompt=prompt), KeyedMemory({"z": Entry("x" * 40)}), [("z", "one")], calls)
+        calls, _, rewritten = stub_calls(["new notes"])
+        _write(RewriteApply(MODEL, prompt), KeyedMemory({"z": Entry("old")}), [("z", "one")], calls)
+        systems[name] = (shortened[0].system_message, rewritten[0].system_message)
+        users[name] = rewritten[0].prompt_message
+    assert users["order"] == users["strength"]
+    for strength, order in zip(systems["strength"], systems["order"], strict=True):
+        assert order.replace(f" {ORDER}", "") == strength
+    assert "order" in ORDER and "recent" in ORDER
+    assert not any(word in ORDER.lower() for word in ("count", "how many", "number", "majority", "times", "tally"))

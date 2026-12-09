@@ -212,6 +212,7 @@ TEXTS: dict[str, str] = {
     "apply/compress/prompt=purpose": "What the notes are (one lesson per game) and what they are for, and to keep what helps; no rule on how to shorten.",
     "apply/compress/prompt=counts": "As purpose, and an explicit method: keep per move how many lessons recommended it and how many warned against it.",
     "apply/compress/prompt=strength": "As purpose, and what an update means: an agreeing lesson strengthens the advice, a contradicting one weakens it; no method or form.",
+    "apply/compress/prompt=order": "As strength, and that the order of the games does not matter: a recent lesson is no stronger evidence than an earlier one.",
     "apply/rewrite": (
         "An LLM rewrites the whole entry with the gradients, told to change about alpha of it, within B. Nothing enforces the step; every write records the realised change."
     ),
@@ -223,6 +224,7 @@ TEXTS: dict[str, str] = {
     ),
     "apply/rewrite/prompt=counts": "As purpose, and an explicit method: keep per move how many lessons recommended it and how many warned against it.",
     "apply/rewrite/prompt=strength": "As purpose, and what an update means: an agreeing lesson strengthens the advice, a contradicting one weakens it; no method or form.",
+    "apply/rewrite/prompt=order": "As strength, and that the order of the games does not matter: a recent lesson is no stronger evidence than an earlier one.",
     # scheduler
     "scheduler": "The step size from the number of updates so far: alpha of a memory write, beta of a table update.",
     "scheduler/constant": "The same step beta at every update.",
@@ -318,6 +320,7 @@ SENTENCES: dict[str, tuple[Sentence, ...]] = {
     "apply/compress/prompt=purpose": (Sentence("SYSTEMS[purpose]", compress.SYSTEMS[ApplyPrompt.PURPOSE], "the system message in place of SYSTEM"),),
     "apply/compress/prompt=counts": (Sentence("SYSTEMS[counts]", compress.SYSTEMS[ApplyPrompt.COUNTS], "the system message in place of SYSTEM"),),
     "apply/compress/prompt=strength": (Sentence("SYSTEMS[strength]", compress.SYSTEMS[ApplyPrompt.STRENGTH], "the system message in place of SYSTEM"),),
+    "apply/compress/prompt=order": (Sentence("SYSTEMS[order]", compress.SYSTEMS[ApplyPrompt.ORDER], "the system message in place of SYSTEM"),),
     "apply/rewrite": (Sentence("SYSTEM", rewrite.SYSTEM), Sentence("PROMPT", rewrite.PROMPT, "every write but the first of an empty entry")),
     "apply/rewrite/prompt=purpose": (
         Sentence("SYSTEMS[purpose]", rewrite.SYSTEMS[ApplyPrompt.PURPOSE], "the system message in place of SYSTEM"),
@@ -329,6 +332,10 @@ SENTENCES: dict[str, tuple[Sentence, ...]] = {
     ),
     "apply/rewrite/prompt=strength": (
         Sentence("SYSTEMS[strength]", rewrite.SYSTEMS[ApplyPrompt.STRENGTH], "the system message in place of SYSTEM"),
+        Sentence("NEUTRAL", rewrite.NEUTRAL, "the user message in place of PROMPT"),
+    ),
+    "apply/rewrite/prompt=order": (
+        Sentence("SYSTEMS[order]", rewrite.SYSTEMS[ApplyPrompt.ORDER], "the system message in place of SYSTEM"),
         Sentence("NEUTRAL", rewrite.NEUTRAL, "the user message in place of PROMPT"),
     ),
     "backward/llm": (Sentence("SYSTEM", llm_backward.SYSTEM), Sentence("PROMPT", llm_backward.PROMPT, "one call per step with feedback")),
