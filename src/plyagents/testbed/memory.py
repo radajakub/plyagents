@@ -292,13 +292,18 @@ def loop(args: argparse.Namespace) -> None:
         for arm in args.arms:
             base, _, prompt = arm.partition("+")
             apply = {} if arm == "none" else {"apply": f"{base}[model={args.compress_model}" + (f",prompt={prompt}" if prompt else "") + "]", "scheduler": args.scheduler}
+            # with a loss (mem-14) the loss writes each lesson in place of the oracle's (p is then the lies' share on top of it, 0 for mem-14):
+            # loop<p>_<arm>_loss, or loop<p>_loss with the lessons appended
+            loss = {"loss": args.loss} if args.loss else {}
             for p in args.p:
-                setup = {"p": p, "lessons": {x: texts[x] for x in sorted(numbers)}, "lies": lies} | apply
-                memories_spec[f"loop{round(p * 100)}" + ("" if arm == "none" else f"_{arm}")] = {"loop": setup, "levels": [LEVEL]}
+                setup = {"p": p, "lessons": {x: texts[x] for x in sorted(numbers)}, "lies": lies} | apply | loss
+                tag = "_".join(part for part in ("" if arm == "none" else arm, "loss" if args.loss else "") if part)
+                memories_spec[f"loop{round(p * 100)}" + (f"_{tag}" if tag else "")] = {"loop": setup, "levels": [LEVEL]}
         states[name] = {"game": spec["game"], "actions": spec["actions"], "class": spec["class"], "memories": memories_spec}
     meta = {"pass": "loop", "prior": str(args.prior), "states_from": str(args.states_from), "p": list(args.p), "chains": args.chains}
-    # the arms only when an LLM Apply is among them, so the mem-5 config (no arms) rebuilds unchanged
+    # the arms only when an LLM Apply is among them, so the mem-5 config (no arms) rebuilds unchanged; the loss only when given (mem-13 unchanged)
     meta |= {"arms": list(args.arms), "scheduler": args.scheduler, "compress_model": args.compress_model} if args.arms != ["none"] else {}
+    meta |= {"loss": args.loss} if args.loss else {}
     out = config(states, args.rounds, args.first_seed, meta, prior_config["actor"]) | {"replicates": args.chains}
     args.out.write_text(json.dumps(out, indent=1) + "\n")
     print(f"{len(states)} states, p {list(args.p)}, {args.chains} chains of {args.rounds} rounds each; wrote {args.out}")
@@ -566,6 +571,55 @@ def chains(
             print(f"   best-move share {first} - {second} (paired) {difference(paired, rng)} over {len(here)} states")
 
 
+def judged_lines(here: list[str], by_chain: dict[str, Any], best: dict[str, set[str]], rng: np.random.Generator) -> None:
+    # mem-14: the loop's loss against the oracle, per state then mean over states. The loss grades on five levels (mistake, dubious, neutral, good,
+    # strong), the oracle on three (good for a best move): an error is a best move graded mistake or dubious, or a non-best move graded good or strong;
+    # neutral is no verdict either way (counted apart). Also: the judgements without a lesson; the lessons that name another move, and whether one of
+    # the named is a best move; and the shared bias: the actor's prior move at a state (its most common first-round move, played with an empty entry)
+    # against the others
+    def error(judged: dict[str, Any]) -> bool:
+        praised, blamed = judged["grade"] in ("good", "strong"), judged["grade"] in ("mistake", "dubious")
+        return blamed if judged["oracle_grade"] == "good" else praised
+
+    errors, late, silent, neutral, named, prior_errors, other_errors, praised = [], [], [], [], [], [], [], []
+    for name in here:
+        chains = by_chain[name].values()
+        rounds = [(k, chain[k]) for chain in chains for k in sorted(chain) if chain[k]["loop"].get("judged")]
+        if not rounds:
+            continue
+        verdicts = [record["loop"]["judged"] for _, record in rounds]
+        errors.append(sum(map(error, verdicts)) / len(verdicts))
+        later = [record["loop"]["judged"] for k, record in rounds if k >= 8]
+        if later:
+            late.append(sum(map(error, later)) / len(later))
+        silent.append(sum(verdict["lesson"] is None for verdict in verdicts) / len(verdicts))
+        neutral.append(sum(verdict["grade"] not in ("mistake", "dubious", "good", "strong") for verdict in verdicts) / len(verdicts))
+        for _, record in rounds:
+            lesson = record["loop"]["judged"]["lesson"]
+            others = set(re.findall(r"<[^>]+>", lesson or "")) - {record["action"]}
+            if others:
+                named.append(bool(others & best[name]))
+        first = Counter(chain[0]["action"] for chain in chains if 0 in chain and chain[0]["action"] is not None).most_common(1)
+        if first:
+            prior = first[0][0]
+            prior_errors += [error(record["loop"]["judged"]) for _, record in rounds if record["action"] == prior]
+            other_errors += [error(record["loop"]["judged"]) for _, record in rounds if record["action"] != prior]
+            if prior not in best[name]:
+                praised += [record["loop"]["judged"]["grade"] in ("good", "strong") for _, record in rounds if record["action"] == prior]
+
+    def share(values: list[bool]) -> str:
+        return f"{sum(values) / len(values):.2f} (n {len(values)})" if values else "-"
+
+    print(
+        f"   {'':9} loss errors {interval(errors, rng)}, rounds 9+ {interval(late, rng) if late else '-'}; neutral or no grade {interval(neutral, rng)}; no lesson"
+        f" {interval(silent, rng)} over {len(errors)} states"
+    )
+    print(
+        f"   {'':9} lessons naming another move: a best one {share(named)}; errors on the prior's move {share(prior_errors)}, on the others"
+        f" {share(other_errors)}; a non-best prior move graded good or strong {share(praised)}"
+    )
+
+
 def loops(names: list[str], records: dict[tuple[str, str], list[dict[str, Any]]], best: dict[str, set[str]], rng: np.random.Generator) -> None:
     # mem-5: per round, the share of a state's chains that play a best move (mean over states); the last round against 1 - p; lock-in: of the chains
     # that earned a lie before the last round, the share that play no best move in any round after the first lie
@@ -601,6 +655,8 @@ def loops(names: list[str], records: dict[tuple[str, str], list[dict[str, Any]]]
                     locked += not any(chain[k]["action"] in best[name] for k in sorted(chain) if k > first)
         lock = f"; lock-in {locked} of {lied} chains with a lie ({locked / lied:.2f})" if lied else ""
         print(f"   {'':9} last round minus 1 - p {difference(last, rng)} over {len(here)} states{lock}")
+        if any(record["loop"].get("judged") for name in here for record in records[(name, memory)]):
+            judged_lines(here, by_chain, best, rng)
         by_round[memory] = {
             name: [
                 sum(chain[r]["action"] in best[name] for chain in by_chain[name].values() if r in chain) / max(1, sum(r in chain for chain in by_chain[name].values()))
@@ -700,6 +756,7 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     four.add_argument("--arms", nargs="+", default=["none"], help="none (the lessons appended, mem-5) or an LLM Apply with its prompt, e.g. rewrite+order (mem-13)")
     four.add_argument("--scheduler", default="constant[beta=0.5]", help="the step of each write of an LLM Apply")
     four.add_argument("--compress-model", default="gemini:gemini-3.5-flash-lite[thinking_enabled=True]", help="the model of the LLM Apply")
+    four.add_argument("--loss", help="an actor loss that writes the lessons in place of the oracle (mem-14), e.g. llm[model=...,inputs=outcome+history]")
     four.add_argument("--first-seed", type=int, default=5000)
     four.add_argument("--out", type=Path, required=True)
     four.set_defaults(run=loop)

@@ -19,11 +19,15 @@ class Loop:
     lies: tuple[tuple[str, tuple[str, ...]], ...]
     apply: str | None = None
     scheduler: str = "constant[beta=0.5]"
+    # the actor loss that judges each move and writes its lesson in place of the oracle's (mem-14, e.g. llm[model=...,inputs=outcome+history]); None:
+    # the oracle's lesson or a lie
+    loss: str | None = None
 
     @classmethod
     def from_config(cls, setup: dict[str, Any]) -> Loop:
         lies = tuple((move, tuple(texts)) for move, texts in setup["lies"].items())
-        return cls(float(setup["p"]), tuple(setup["lessons"].items()), lies, setup.get("apply"), setup.get("scheduler", "constant[beta=0.5]"))
+        scheduler = setup.get("scheduler", "constant[beta=0.5]")
+        return cls(float(setup["p"]), tuple(setup["lessons"].items()), lies, setup.get("apply"), scheduler, setup.get("loss"))
 
     def earned(self, draw: Draw, state: str, action: str) -> tuple[str, bool]:
         # the lesson the move earns, and whether it is a lie: one uniform number of the sample decides the lie, a second which one; seeded by the state

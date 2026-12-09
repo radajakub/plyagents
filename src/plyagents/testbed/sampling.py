@@ -81,6 +81,7 @@ from pydantic import BaseModel, create_model
 
 from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_presses, loop_entry, read_cells, sample_path
 from plyagents.testbed.history import chances, info_line, play, replay, simulate, uniform, uses_uniform
+from plyagents.testbed.judge import judge_loop_move, loss_model, loss_prompt
 from plyagents.testbed.writes import apply_model, build_entry, loop_written_entry, write_loop_lesson
 from plyagents.textrl.actors.llm import LLMActor
 from plyagents.textrl.apply.base import SEPARATOR
@@ -474,6 +475,8 @@ async def run(args: argparse.Namespace) -> None:
         # the loop's Apply (mem-13), as a Writes of no lessons for apply_model
         loops = [Writes((), cell.loop.apply, None, cell.loop.scheduler) for cell in cells if cell.loop is not None and cell.loop.apply is not None]
         models = sorted(set(models) | {model for writes in loops for model in [apply_model(writes)] if model is not None})
+        # the loop's loss (mem-14)
+        models = sorted(set(models) | {model for cell in cells if cell.loop is not None and cell.loop.loss is not None for model in [loss_model(cell.loop.loss)] if model})
         plan_json = {"planned": len(planned), "remaining": len(left), "unit": "samples", "models": models, "outputs": [str(args.out)]}
         print(
             json.dumps(plan_json | {"problems": problems})
@@ -493,16 +496,24 @@ async def run(args: argparse.Namespace) -> None:
             built = await build_entry(cast(LLM, echo), cell, cell.writes, args.out, save=False) if cell.writes is not None else None
             # a loop with an Apply (mem-13): each earned lesson written into the entry with the echo
             written: str | None = None
+            # a loop with a loss (mem-14): the loss's prompt for the last move is shown too; the echo's lessons stay the oracle's
+            judged: list[dict[str, Any]] = []
+            shown = ""
             for sample in range(3 if cell.sequential else 1):
                 entry = built if cell.writes is not None else written if cell.loop is not None and cell.loop.apply is not None else SEPARATOR.join(earned) or None
                 draw = Draw(0, sample, samples, replicates, first)
                 saved = await (prompt_once(cast(LLM, echo), cell, draw) if cell.prompt is not None else sample_once(op, cell, draw, earlier, entry))
                 earlier.append((saved["action"], saved["outcome"]))
+                if cell.loop is not None and cell.loop.loss is not None and saved["action"] is not None:
+                    shown = loss_prompt(cast(LLM, echo), cell, saved, judged)
+                    judged.append(saved)
                 if saved.get("loop") is not None and saved["loop"]["earned"] is not None:
                     if cell.loop is not None and cell.loop.apply is not None:
                         written = (await write_loop_lesson(cast(LLM, echo), cell, draw, entry or "", saved["loop"]["earned"], len(earned)))[0] or None
                     earned.append(saved["loop"]["earned"])
             print(f"\n== {cell.name}\n{echo.prompts[-1]}")
+            if judged:
+                print(f"\n-- the loss's prompt for its last move\n{shown}")
         return
 
     print(f"{len(cells)} cells, {len(left)} of {len(planned)} samples to ask", flush=True)
@@ -541,6 +552,11 @@ async def run(args: argparse.Namespace) -> None:
             saved = await sample_once(op, cell, draw, earlier_presses(args.out, cell, draw), entry)
             if write is not None:
                 saved["loop"]["write"] = write
+            if cell.loop is not None and cell.loop.loss is not None and saved["action"] is not None:
+                # the loop's loss judges the move (mem-14); its lesson, or none, is what the move earns in place of the oracle's
+                chain = [json.loads(sample_path(args.out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
+                judged = await judge_loop_move(op.llm, cell, draw, saved, chain)
+                saved["loop"] |= {"earned": judged["lesson"], "lie": False, "judged": judged}
         except Exception as error:
             # left unsaved, so a run again asks it again; the run ends with an error once the others are done
             failed += 1
