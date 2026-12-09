@@ -1261,7 +1261,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "plybench", extras = ["api", "viz", "store"], specifier = ">=5.5.0,<6" },
-    { name = "plyllm", specifier = ">=1.8.0,<2" },
+    { name = "plyllm", specifier = ">=1.9.0,<2" },
 ]
 
 [package.metadata.requires-dev]
@@ -1303,15 +1303,15 @@ viz = [
 
 [[package]]
 name = "plyllm"
-version = "1.8.0"
+version = "1.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "python-dotenv" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bb/9b/3a682feb42b2cecd9d2ddb28e7bbef903ef0bdd4386c85d90b2bc2f9a3de/plyllm-1.8.0.tar.gz", hash = "sha256:05c366db2427d1e0c896c5eca6ce6daeebe2ecfb9011ec4fba3d9c1bae51b761", size = 267550, upload-time = "2026-12-09T09:38:57.293Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ff/d7/c8fe9229739de74d26b5e868d551e3b519349a4490160dd4521b3a8da8fb/plyllm-1.9.0.tar.gz", hash = "sha256:1107b14601e0857dd00df1650888a91731c37b9d0c3834d806475a0b271d2541", size = 268077, upload-time = "2026-12-09T10:57:48.472Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0c/bd/9754814293479c03a1b1ffaad322809926f93cc84c23ff43a7f45a6d9f29/plyllm-1.8.0-py3-none-any.whl", hash = "sha256:35294c138c739b07f4e7806878a8cc14b082f6a883a0e966aac481d5806c4d6c", size = 103435, upload-time = "2026-12-09T09:38:55.936Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/b5/2048d29c598528ad6b7993448db4c41343abfed749e3c77ca66b3e8aac8c/plyllm-1.9.0-py3-none-any.whl", hash = "sha256:f0c70dd874b768c145da2137b0f3a5928a170e0cf531ab5483daac56b311c560", size = 103632, upload-time = "2026-12-09T10:57:46.967Z" },
 ]
 
 [package.optional-dependencies]
