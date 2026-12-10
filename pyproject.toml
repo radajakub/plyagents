@@ -12,6 +12,7 @@ dependencies = [
 
 [project.entry-points."plybench.players"]
 textrl = "plyagents.textrl.register:register_players"
+llmrun = "plyagents.llmrun.register:register_players"
 
 [build-system]
 requires = ["hatchling"]
