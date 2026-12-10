@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 authors = [{ name = "Jakub Rada", email = "dev.jakubrada@icloud.com" }]
 dependencies = [
-    "plybench[api,viz,store]>=5.5.0,<6",
+    "plybench[api,viz,store]>=5.6.0,<6",
     "plyllm>=1.9.0,<2",
 ]
 
