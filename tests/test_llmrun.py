@@ -171,6 +171,8 @@ def test_the_player_is_registered_and_trained_games_are_appended_while_tested_ga
     last = _state(harness, EPOCHS)["games"]
     assert all(len(game["turns"]) == 1 and game["ending"].startswith("Result of your previous game: ") for game in last)
 
+    # every request, also of the earlier games in the history, ends with how to answer (without it the first pilot's model dropped the "button:" and played illegal moves)
+    assert stub.prompts and all("Action: <button:colour>" in prompt for prompt in stub.prompts)
     # one system prompt for every call, and the ending of the earlier games in front of a game's first request (the first game of the run has none)
     assert len(set(stub.systems)) == 1
     assert any("Result of your previous game" in prompt for prompt in stub.prompts) and not any("Result of your previous game" in prompt for prompt in stub.prompts[:1])
@@ -253,7 +255,7 @@ def test_every_cut_policy_cuts_in_the_run_and_tells_the_model_only_when_the_run_
     monkeypatch.chdir(tmp_path)
     stub = _scripted()
     seen = _recorded(stub)
-    harness = _harness(stub, 700, options)
+    harness = _harness(stub, 1000, options)
     asyncio.run(harness.run(sync=True))
     told = [prompt for prompt in seen if "was cut at its start" in prompt[0][1]]
     steps = _steps(harness)

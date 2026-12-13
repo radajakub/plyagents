@@ -53,9 +53,13 @@ class RunHistoryPlayer(LearnablePlayer[RunUpdate]):
     async def __call__(self, game: TurnBasedGame, observation: InterfaceObservation, legal_moves: list[InterfaceAction]) -> PlayerOutput:
         adapter = self._adapter
         assert adapter is not None, "Prompt adapter not initialized; call initialize_policy first"
-        request = f"{adapter.observation_prompt(adapter.format_observation(observation))}\n\n{adapter.legal_moves_prompt(adapter.format_legal_actions(legal_moves))}"
-        # the rules and how to answer stay in front of whatever history is kept; the request of this move is shown alone in the record, the history it was asked with is not copied
-        instructions = f"{adapter.head_prompt}\n\n{self._strategy.output_prompt(adapter.action_format())}\n\n{FRAME}"
+        # every request ends with how to answer, as in LLMPlayer's prompt: given once at the top, a model drops the "button:" of its answer and plays an illegal move (the first pilot)
+        request = (
+            f"{adapter.observation_prompt(adapter.format_observation(observation))}\n\n{adapter.legal_moves_prompt(adapter.format_legal_actions(legal_moves))}"
+            f"\n\n{self._strategy.output_prompt(adapter.action_format())}"
+        )
+        # the rules stay in front of whatever history is kept; the request of this move is shown alone in the record, the history it was asked with is not copied
+        instructions = f"{adapter.head_prompt}\n\n{FRAME}"
         system = LLMMessage.system(adapter.system_prompt)
         buffer = units(self._games, self._current, request)
         config = self._config
