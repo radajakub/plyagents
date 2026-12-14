@@ -12,7 +12,7 @@ from plyagents.llmrun.history import Cut
 from plyagents.textrl.configs.model import ModelSpec
 from plyagents.textrl.utils.options import read_options
 
-_OPTIONS = {"model", "limit", "cut", "window", "tell", "reasoning", "chars_per_token", "observation", "checkpoint"}
+_OPTIONS = {"model", "limit", "cut", "window", "tell", "reasoning", "trace", "chars_per_token", "observation", "checkpoint"}
 # the providers whose client sends the reasoning of an earlier answer back
 _REASONING_PROVIDERS = (Provider.VLLM, Provider.OLLAMA)
 CHARS_PER_TOKEN = 3.0
@@ -33,6 +33,8 @@ class RunHistoryParams(CheckpointedParams):
     tell: bool = True
     # whether the reasoning of every earlier answer is kept in the history (an ablation); only where the client sends it back (vLLM, Ollama)
     reasoning: bool = False
+    # whether every move's step data holds the messages it was sent (a diagnostic: the history is otherwise not stored with the games, and it is large)
+    trace: bool = False
     # how the tokens of a text are estimated: its characters over this (plyllm has no tokenizer); the real input tokens of each call are recorded to check it
     chars_per_token: float = CHARS_PER_TOKEN
     # what the LLM is shown of the state
@@ -41,7 +43,7 @@ class RunHistoryParams(CheckpointedParams):
 
     @classmethod
     def from_string(cls, params_string: str) -> RunHistoryParams:
-        # format: model=vllm:qwen-3.8-27b-fp8[thinking_enabled=True,max_tokens=32768],limit=32768[,cut=fit|half|window][,window=N][,tell=true][,reasoning=false][,chars_per_token=3.0][,observation=actions][,checkpoint=<path>]
+        # format: model=vllm:qwen-3.8-27b-fp8[thinking_enabled=True,max_tokens=32768],limit=32768[,cut=fit|half|window][,window=N][,tell=true][,reasoning=false][,trace=false][,chars_per_token=3.0][,observation=actions][,checkpoint=<path>]
         options = read_options(params_string, _OPTIONS, "llmrun params")
         for required in ("model", "limit"):
             if required not in options:
@@ -68,7 +70,8 @@ class RunHistoryParams(CheckpointedParams):
         if observation is None:
             raise ValueError(f"Invalid llmrun observation {options['observation']!r}; choose from {ObservationType.values()}")
         checkpoint = options.get("checkpoint")
-        return cls(model, limit, cut, window, to_bool(options.get("tell", cls.tell)), reasoning, chars_per_token, observation, Path(checkpoint) if checkpoint else None)
+        trace = to_bool(options.get("trace", cls.trace))
+        return cls(model, limit, cut, window, to_bool(options.get("tell", cls.tell)), reasoning, trace, chars_per_token, observation, Path(checkpoint) if checkpoint else None)
 
     def _options(self) -> list[tuple[str, str]]:
         # the model and the limit, and every other option that differs from its default, so a new option leaves existing specs and paths unchanged
@@ -81,6 +84,8 @@ class RunHistoryParams(CheckpointedParams):
             options.append(("tell", str(self.tell)))
         if self.reasoning is not RunHistoryParams.reasoning:
             options.append(("reasoning", str(self.reasoning)))
+        if self.trace is not RunHistoryParams.trace:
+            options.append(("trace", str(self.trace)))
         if self.chars_per_token != CHARS_PER_TOKEN:
             options.append(("chars_per_token", str(self.chars_per_token)))
         if self.observation is not RunHistoryParams.observation:

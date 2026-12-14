@@ -268,6 +268,27 @@ def test_every_cut_policy_cuts_in_the_run_and_tells_the_model_only_when_the_run_
         assert max(len(prompt) for prompt in seen) <= 2 * 3 + 1
 
 
+def test_the_messages_of_a_move_are_in_its_step_data_only_when_the_run_traces(tmp_path, monkeypatch):
+    assert (
+        RunHistoryParams.from_string(f"model={MODEL},limit=2000,trace=true").trace is True and "trace" not in RunHistoryParams.from_string(f"model={MODEL},limit=2000").to_string()
+    )
+    for name, options in (("traced", ",trace=true"), ("plain", "")):
+        (tmp_path / name).mkdir()
+        monkeypatch.chdir(tmp_path / name)
+        stub = _scripted()
+        seen = _recorded(stub)
+        harness = _harness(stub, 100_000, options)
+        asyncio.run(harness.run(sync=True))
+        steps = _steps(harness)
+        if options:
+            # the system message first, then exactly the messages the client got, the last one the request of the move
+            assert all(step["history"]["messages"][0]["role"] == "system" for step in steps)
+            sent = [[content for _, content, _ in prompt] for prompt in seen]
+            assert steps and all([m["content"] for m in step["history"]["messages"][1:]] in sent for step in steps)
+        else:
+            assert steps and all("messages" not in step["history"] for step in steps)
+
+
 def test_the_reasoning_is_kept_in_the_conversation_only_when_the_run_keeps_it(tmp_path, monkeypatch):
     from plyllm import LLMResponse, LLMTokens
     from plyllm.response import OutputText, ReasoningTrace

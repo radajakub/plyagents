@@ -100,6 +100,12 @@ class RunHistoryPlayer(LearnablePlayer[RunUpdate]):
                 "cut": config.cut.value,
                 "limit": self._config.limit,
                 "estimated_tokens": estimate("\n\n".join((system.content, *(message.content for message in sent))), self._config.chars_per_token),
+                # the messages as the client gets them (the reasoning of an answer is in its raw), only when the run asks for it
+                **(
+                    {"messages": [{"role": message.role, "content": message.content, "reasoning": (message.raw or {}).get("reasoning")} for message in (system, *sent)]}
+                    if config.trace
+                    else {}
+                ),
             },
         }
         self._current.append(turn)
