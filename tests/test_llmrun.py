@@ -11,7 +11,7 @@ from typing import cast
 import pytest
 from plybench.app import PlyBench
 from plybench.harness.training.training import TrainingHarness
-from plyllm import LLM, LLMConfig
+from plyllm import LLM, LLMConfig, LLMMessage
 from scripted import ScriptedLLM
 
 from plyagents.llmrun.history import FRAME, Cut, Game, Turn, estimate, messages, notice, start_of, units
@@ -287,6 +287,19 @@ def test_the_messages_of_a_move_are_in_its_step_data_only_when_the_run_traces(tm
             assert steps and all([m["content"] for m in step["history"]["messages"][1:]] in sent for step in steps)
         else:
             assert steps and all("messages" not in step["history"] for step in steps)
+
+
+def test_a_traced_prompt_renders_every_message_with_its_role_and_the_reasoning_of_the_answers():
+    from plyagents.llmrun.player import _rendered
+
+    sent = [
+        LLMMessage.user("request 1"),
+        LLMMessage.assistant("answer 1", (), {"reasoning": "thought 1"}),
+        LLMMessage.assistant("answer 2", (), None),
+        LLMMessage.user("request 3"),
+    ]
+    text = _rendered(LLMMessage.system("rules"), sent)
+    assert text == "[system]\nrules\n\n[user]\nrequest 1\n\n[assistant]\n<think>\nthought 1\n</think>\nanswer 1\n\n[assistant]\nanswer 2\n\n[user]\nrequest 3"
 
 
 def test_the_reasoning_is_kept_in_the_conversation_only_when_the_run_keeps_it(tmp_path, monkeypatch):

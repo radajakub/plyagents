@@ -26,6 +26,15 @@ STATE_FILE = "state.json"
 UPDATE_FILE = "update.json"
 
 
+def _rendered(system: LLMMessage, sent: list[LLMMessage]) -> str:
+    # the prompt as one text: each message under its role, the reasoning of an answer in front of it between <think> tags, as the history carries it
+    parts = [
+        f"[{message.role}]\n" + (f"<think>\n{reasoning}\n</think>\n" if (reasoning := (message.raw or {}).get("reasoning")) else "") + message.content
+        for message in (system, *sent)
+    ]
+    return "\n\n".join(parts)
+
+
 @dataclass(frozen=True)
 class RunUpdate:
     # what one training game adds to the buffer
@@ -71,7 +80,8 @@ class RunHistoryPlayer(LearnablePlayer[RunUpdate]):
 
         # one seed per move from the player's stream; an unseeded game sends none
         seed = int(self.rng.integers(SEED_LIMIT)) if self.seeded else None
-        shown = [LLMMessage.user(request)]
+        # the record shows the request alone; a traced run shows the whole prompt as sent (every message with its role and the reasoning of the answers), so a trace of the game prints it
+        shown = [LLMMessage.user(_rendered(system, sent) if config.trace else request)]
         model = self._config.model.config
         try:
             response = await self._llm.generate(model, system, sent, output_schema=self._strategy.get_output_schema(), seed=seed)
