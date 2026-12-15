@@ -105,8 +105,13 @@ class Cell:
     prompt: Prompt | None = None
 
     @property
+    def state_bandit(self) -> bool:
+        # a state of a game as a game of one move (plybench's state_bandit): its moves have fixed values, so the press is played by them
+        return self.game.startswith("state_bandit:")
+
+    @property
     def plays(self) -> bool:
-        return self.epoch_games is not None or self.schedule is not None
+        return self.epoch_games is not None or self.schedule is not None or self.state_bandit
 
     @property
     def name(self) -> str:

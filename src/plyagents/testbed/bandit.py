@@ -44,7 +44,7 @@ from plybench.analysis.statistics.distribution import Distribution
 from plybench.analysis.statistics.intervals import t_ci
 
 from plyagents.testbed.cells import Cell, read_cells, read_runs
-from plyagents.testbed.history import chances, outcome_number, simulate
+from plyagents.testbed.history import chances, press_won, simulate
 
 LAST = 25
 
@@ -169,8 +169,8 @@ def phase_measures(pressed: list[int | None], won: list[bool | None], chance: di
 def reference_run(cell: Cell, policy: str, window: int | None, replicate: int, samples: int, buttons: int) -> dict[str, Any]:
     # a reference policy on the run's outcome numbers, as testbed sample simulates it for the graphs
     pressed = simulate(cell, policy, window, replicate, samples, buttons)
-    won = [outcome_number(replicate * samples + k) < chances(cell, k + 1)[button] for k, button in enumerate(pressed)]
-    return phase_measures(list(pressed), list(won), chance=chances_per_game(cell, samples))
+    results = [press_won(cell, replicate * samples + k, chances(cell, k + 1)[button]) for k, button in enumerate(pressed)]
+    return phase_measures(list(pressed), list(results), chance=chances_per_game(cell, samples))
 
 
 def interval(values: list[float], rate: bool = False) -> str:
@@ -222,8 +222,8 @@ def phased_tables(cells: dict[str, Cell], runs: dict[str, dict[int, list[dict[st
     for name in sorted(runs):
         cell, replicates = cells[name], runs[name]
         complete = {r: records for r, records in replicates.items() if len(records) == samples}
-        # a schedule of one phase (a static task, expl-4) still gets the tables: regret and the paired difference to UCB1
-        if not complete or (cell.schedule is None and len(phases(chances_per_game(cell, samples))) < 2):
+        # a schedule of one phase (a static task, expl-4) and a state bandit still get the tables: regret and the paired difference to UCB1
+        if not complete or (cell.schedule is None and not cell.state_bandit and len(phases(chances_per_game(cell, samples))) < 2):
             continue
         legal = next(iter(complete.values()))[0]["legal"]
         order = sorted(complete)

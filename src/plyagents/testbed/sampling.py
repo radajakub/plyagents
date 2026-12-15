@@ -21,6 +21,8 @@ the statistics of its last "window" games (default 20). "schedule": [{"from": 1,
 probabilities of the buttons (listed order) from each game on, in place of the game's own (any number of switches; the prompt does not show them). With
 played presses the job report also draws, per state, the share of blue presses (running mean over 5 games) and the cumulative regret per game, the
 replicates of a cell as one series, with UCB1 and epsilon-greedy (0.1), each on all games and on the window, simulated on the same outcome numbers.
+A state of a game plays without either: a cell whose game is `state_bandit:game=tic_tac_toe,path=4;0` (plybench) has the moves of that state, and a press
+gives the move's value under best play (won, drawn or lost), the same at every press; the references reward a press with that value ((Q + 1) / 2).
 With "replay": true the earlier presses of the replicate are fed to the player before each sample, as its own training would have: into its record
 (the counts the actor's counts=results shows; a level's "window": N feeds only the last N) and, for a tabular critic, into its action values (all of
 them, in order; the critic's step size sets how fast it forgets). A level's "player": ",critic=..." adds to the player's spec. "system": "..." in the config replaces the actor's frame (its system prompt) in every cell. A level whose line uses {counts} or {history} asks
