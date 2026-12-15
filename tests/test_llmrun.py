@@ -11,10 +11,10 @@ from typing import cast
 import pytest
 from plybench.app import PlyBench
 from plybench.harness.training.training import TrainingHarness
-from plyllm import LLM, LLMConfig, LLMMessage
+from plyllm import LLM, FailureKind, LLMCallError, LLMConfig, LLMMessage
 from scripted import ScriptedLLM
 
-from plyagents.llmrun.history import FRAME, Cut, Game, Turn, estimate, messages, notice, start_of, units
+from plyagents.llmrun.history import FRAME, Cut, Game, Turn, estimate, messages, notice, overflow, shrunk, start_of, units
 from plyagents.llmrun.params import RunHistoryParams
 from plyagents.llmrun.player import RunHistoryPlayer
 from plyagents.llmrun.register import register_players
@@ -345,3 +345,75 @@ def test_the_reasoning_is_kept_in_the_conversation_only_when_the_run_keeps_it(tm
             assert all(turn["reasoning"].startswith("thought ") for turn in turns) and raws and all(raw and raw["reasoning"].startswith("thought ") for raw in raws)
         else:
             assert all("reasoning" not in turn for turn in turns) and raws and all(raw is None for raw in raws)
+
+
+MESSAGE = (
+    "BadRequestError: Error code: 400 - This model's maximum context length is 65536 tokens. However, you requested 32768 output tokens and your prompt contains at least "
+    "32769 input tokens, for a total of at least 65537 tokens. Please reduce the length of the input prompt or the number of requested output tokens. (parameter=input_tokens, value=32769)"
+)
+
+
+def test_a_refusal_for_a_context_that_is_too_long_names_the_accepted_size_and_the_real_one_and_the_limit_shrinks_below_the_refused_one():
+    # the refusal of the block B job: 32 768 tokens are accepted, the prompt had 32 769
+    assert overflow(MESSAGE) == (32768, 32769) and overflow("BadRequestError: Error code: 400 - something else") is None
+    # a prompt estimated at 30 000 that was 36 000 in the server's tokens has to be estimated at 30 000 * 32 768 / 36 000 = 27 306
+    assert shrunk(30_000, 30_000, 32_768, 36_000) == 27_306
+    # a prompt one token too long still moves the limit, so the retry ends
+    assert shrunk(30_000, 30_000, 32_768, 32_769) == 29_999 and shrunk(30_000, 20_000, 32_768, 32_769) == 19_999
+
+
+def _refusing(stub: ScriptedLLM, accepted: int, tokens_per_char: float) -> list[tuple[int, int]]:
+    # the server counts tokens_per_char tokens per character and refuses any prompt above accepted tokens, in the words of vLLM; returns (real size, accepted size) of every refusal
+    refused: list[tuple[int, int]] = []
+    generate = stub.generate
+
+    async def server(model_config, system, messages, output_schema=None, seed=None):
+        real = int((len(system.content) + sum(len(message.content) for message in messages)) * tokens_per_char)
+        if real > accepted:
+            refused.append((real, accepted))
+            raise LLMCallError(
+                FailureKind.PROVIDER,
+                f"BadRequestError: Error code: 400 - This model's maximum context length is {accepted + 50} tokens. However, you requested 50 output tokens and your prompt contains "
+                f"at least {real} input tokens, for a total of at least {real + 50} tokens.",
+            )
+        return await generate(model_config, system, messages, output_schema, seed)
+
+    stub.generate = server  # type: ignore[method-assign]
+    return refused
+
+
+def test_a_prompt_the_server_refuses_as_too_long_is_cut_again_told_and_recorded(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    stub = _scripted()
+    # the estimate (3 characters per token) is far below the server's count (one token per character), and the limit lets the whole history in
+    refused = _refusing(stub, 1800, 1.0)
+    seen = _recorded(stub)
+    harness = _harness(stub, 100_000)
+    asyncio.run(harness.run(sync=True))
+    steps = _steps(harness)
+    assert refused and steps
+    # the refusals of the test games are in their records, which the helper does not read
+    tested = [step.data or {} for epoch in harness.get_results().epochs for tracker in epoch.tests for game in tracker.games if game is not None for step in game.steps]
+    # every prompt the server took fits; the moves it refused first were cut again, told, and carry every refusal with its real size
+    assert all(step["history"]["estimated_tokens"] * 3 <= 1800 + 3 for step in steps) and seen
+    retried = [step for step in steps + tested if "refused" in step["history"]]
+    assert retried and len(refused) == sum(len(step["history"]["refused"]) for step in retried)
+    for step in retried:
+        history = step["history"]
+        assert history["dropped"] > 0 and history["notice"] is not None and history["limit"] == 100_000
+        assert all(entry["real_tokens"] > 1800 and entry["limit"] > 0 for entry in history["refused"])
+        assert [entry["limit"] for entry in history["refused"]] == sorted((entry["limit"] for entry in history["refused"]), reverse=True)
+    # a move the server took at once has no record of refusals
+    assert all("refused" not in step["history"] for step in steps if step["history"]["dropped"] == 0)
+
+
+def test_a_server_that_refuses_a_prompt_for_another_reason_still_stops_the_run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    stub = _scripted()
+
+    async def broken(model_config, system, messages, output_schema=None, seed=None):
+        raise LLMCallError(FailureKind.PROVIDER, "BadRequestError: Error code: 400 - something else")
+
+    stub.generate = broken  # type: ignore[method-assign]
+    with pytest.raises(LLMCallError, match="something else"):
+        asyncio.run(_harness(stub, 100_000).run(sync=True))

@@ -19,7 +19,7 @@ from plybench.trackers.step_data import StepData
 from plybench.utils.seed import SEED_LIMIT
 from plyllm import LLM, FailureKind, LLMCallError, LLMMessage
 
-from plyagents.llmrun.history import FRAME, Game, Turn, estimate, messages, notice, start_of, units
+from plyagents.llmrun.history import FRAME, Game, Turn, estimate, messages, notice, overflow, shrunk, start_of, units
 from plyagents.llmrun.params import RunHistoryParams
 
 STATE_FILE = "state.json"
@@ -72,30 +72,40 @@ class RunHistoryPlayer(LearnablePlayer[RunUpdate]):
         system = LLMMessage.system(adapter.system_prompt)
         buffer = units(self._games, self._current, request)
         config = self._config
-        start = start_of(buffer, f"{system.content}\n\n{instructions}", config.limit, config.chars_per_token, config.cut, config.window, config.tell)
-        kept = buffer[start:]
-        # the notice to the model, when the start was cut and the run tells it
-        cut = notice(start, len(buffer) - 1) if config.tell and start > 0 else ""
-        sent = messages(kept, instructions, cut, config.reasoning_text)
-
         # one seed per move from the player's stream; an unseeded game sends none
         seed = int(self.rng.integers(SEED_LIMIT)) if self.seeded else None
-        # the record shows the request alone; a traced run shows the whole prompt as sent (every message with its role and the reasoning of the answers), so a trace of the game prints it
-        shown = [LLMMessage.user(_rendered(system, sent) if config.trace else request)]
         model = self._config.model.config
-        try:
-            response = await self._llm.generate(model, system, sent, output_schema=self._strategy.get_output_schema(), seed=seed)
-        except LLMCallError as error:
-            # an answer that cannot be played is the model's move, recorded as a failure as LLMPlayer records it; transport failures raise
-            failure = _MODEL_FAILURES.get(error.kind)
-            if failure is None or error.response is None:
-                raise
-            detail = error.response.output_text if error.kind is FailureKind.UNPARSEABLE else str(error)
-            output = LLMPlayer._player_output(error.response, model, None, failure, detail, system, shown, None, [])
-            answer, reasoning = error.response.output_text, error.response.reasoning
-        else:
-            output = LLMPlayer._process_response(adapter, self._strategy, response, model, legal_moves, system, shown, [])
-            answer, reasoning = response.output_text, response.reasoning
+        # the cut is the estimate's; when the server refuses the prompt as longer than its context, the move is cut again with the limit scaled by the real size the server names, and
+        # asked again (the refusal costs no answer), until it fits. Every refusal is recorded. Without a refusal this is one pass
+        limit = config.limit
+        refused: list[dict[str, int]] = []
+        while True:
+            start = start_of(buffer, f"{system.content}\n\n{instructions}", limit, config.chars_per_token, config.cut, config.window, config.tell)
+            kept = buffer[start:]
+            # the notice to the model, when the start was cut and the run tells it
+            cut = notice(start, len(buffer) - 1) if config.tell and start > 0 else ""
+            sent = messages(kept, instructions, cut, config.reasoning_text)
+            estimated = estimate("\n\n".join((system.content, *(message.content for message in sent))), config.chars_per_token)
+            # the record shows the request alone; a traced run shows the whole prompt as sent (every message with its role and the reasoning of the answers), so a trace of the game prints it
+            shown = [LLMMessage.user(_rendered(system, sent) if config.trace else request)]
+            try:
+                response = await self._llm.generate(model, system, sent, output_schema=self._strategy.get_output_schema(), seed=seed)
+            except LLMCallError as error:
+                if (too_long := overflow(str(error))) is not None:
+                    refused.append({"limit": limit, "estimated_tokens": estimated, "real_tokens": too_long[1]})
+                    limit = shrunk(limit, estimated, *too_long)
+                    continue
+                # an answer that cannot be played is the model's move, recorded as a failure as LLMPlayer records it; transport failures raise
+                failure = _MODEL_FAILURES.get(error.kind)
+                if failure is None or error.response is None:
+                    raise
+                detail = error.response.output_text if error.kind is FailureKind.UNPARSEABLE else str(error)
+                output = LLMPlayer._player_output(error.response, model, None, failure, detail, system, shown, None, [])
+                answer, reasoning = error.response.output_text, error.response.reasoning
+            else:
+                output = LLMPlayer._process_response(adapter, self._strategy, response, model, legal_moves, system, shown, [])
+                answer, reasoning = response.output_text, response.reasoning
+            break
 
         # the reasoning is kept only where the run keeps it; its estimate is part of the history it makes
         turn = Turn(request, answer, "\n".join(reasoning) if config.reasoning else "")
@@ -109,7 +119,9 @@ class RunHistoryPlayer(LearnablePlayer[RunUpdate]):
                 "notice": cut or None,
                 "cut": config.cut.value,
                 "limit": self._config.limit,
-                "estimated_tokens": estimate("\n\n".join((system.content, *(message.content for message in sent))), self._config.chars_per_token),
+                "estimated_tokens": estimated,
+                # the prompts the server refused as too long before this one fitted: the limit it was cut with, its estimate and its real size
+                **({"refused": refused} if refused else {}),
                 # the messages as the client gets them (the reasoning of an answer is in its raw), only when the run asks for it
                 **(
                     {"messages": [{"role": message.role, "content": message.content, "reasoning": (message.raw or {}).get("reasoning")} for message in (system, *sent)]}

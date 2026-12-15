@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -69,6 +70,24 @@ def units(games: Sequence[Game], current: Sequence[Turn], observation: str) -> l
 
 def estimate(text: str, chars_per_token: float) -> int:
     return math.ceil(len(text) / chars_per_token)
+
+
+# the refusal of a prompt that is too long, as the vLLM server words it: the context, the answer asked for and the prompt's size in the server's tokens
+_OVERFLOW = re.compile(r"maximum context length is (\d+) tokens\. However, you requested (\d+) output tokens and your prompt contains at least (\d+) input tokens")
+
+
+def overflow(message: str) -> tuple[int, int] | None:
+    # (the largest prompt the server accepts, the real size of the prompt in tokens) from such a refusal; None for any other error
+    match = _OVERFLOW.search(message)
+    if match is None:
+        return None
+    context, output, real = (int(group) for group in match.groups())
+    return context - output, real
+
+
+def shrunk(limit: int, estimated: int, accepted: int, real: int) -> int:
+    # the limit that makes the estimate of the prompt fit what the server accepts: the estimate scaled by its real size, and always below the limit that was refused
+    return min(limit - 1, accepted * estimated // real)
 
 
 class Cut(ExtendedEnum):
