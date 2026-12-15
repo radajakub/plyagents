@@ -140,7 +140,12 @@ def notice(dropped: int, earlier: int) -> str:
     )
 
 
-def messages(kept: Sequence[Unit], instructions: str, cut: str) -> list[LLMMessage]:
+def with_reasoning(reasoning: str, answer: str) -> str:
+    # the reasoning of an answer as text in front of it, for a history that keeps it in the message and not in the client's reasoning field
+    return f"Reasoning:\n{reasoning}\n\n{answer.strip()}"
+
+
+def messages(kept: Sequence[Unit], instructions: str, cut: str, reasoning_text: bool = False) -> list[LLMMessage]:
     # the units as chat messages; the instructions and the notice of a cut in front of the first request, so they stay whatever was cut, and every ending in front of its next
     # game's first move
     out: list[LLMMessage] = []
@@ -148,5 +153,8 @@ def messages(kept: Sequence[Unit], instructions: str, cut: str) -> list[LLMMessa
         parts = (instructions, cut) if index == 0 else ()
         out.append(LLMMessage.user("\n\n".join(part for part in (*parts, unit.before, unit.user) if part)))
         if unit.assistant is not None:
-            out.append(LLMMessage.assistant(unit.assistant, (), {"reasoning": unit.reasoning} if unit.reasoning else None))
+            if unit.reasoning and reasoning_text:
+                out.append(LLMMessage.assistant(with_reasoning(unit.reasoning, unit.assistant)))
+            else:
+                out.append(LLMMessage.assistant(unit.assistant, (), {"reasoning": unit.reasoning} if unit.reasoning else None))
     return out

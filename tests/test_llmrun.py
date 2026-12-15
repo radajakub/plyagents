@@ -34,6 +34,14 @@ def test_the_cut_the_telling_and_the_reasoning_are_options_that_read_back():
     assert RunHistoryParams.from_string(params.to_string()) == params and not set("=,[]") & set(params.path_suffix)
     window = RunHistoryParams.from_string(f"model={MODEL},limit=2000,cut=window,window=20")
     assert window.window == 20 and RunHistoryParams.from_string(window.to_string()) == window and window.path_suffix != params.path_suffix
+    text = RunHistoryParams.from_string("model=vllm:qwen-3.8-27b-fp8,limit=2000,reasoning=true,reasoning_text=true")
+    assert (
+        text.reasoning_text is True
+        and RunHistoryParams.from_string(text.to_string()) == text
+        and text.path_suffix != RunHistoryParams.from_string(text.to_string().replace(",reasoning_text=True", "")).path_suffix
+    )
+    with pytest.raises(ValueError, match="needs reasoning=true"):
+        RunHistoryParams.from_string(f"model={MODEL},limit=2000,reasoning_text=true")
     plain = RunHistoryParams.from_string(f"model={MODEL},limit=2000")
     assert plain.cut is Cut.FIT and plain.tell is True and plain.reasoning is False and "cut" not in plain.to_string()
 
@@ -318,7 +326,7 @@ def test_the_reasoning_is_kept_in_the_conversation_only_when_the_run_keeps_it(tm
                 seed=seed,
             )
 
-    for name, options in (("kept", ",reasoning=true"), ("dropped", "")):
+    for name, options in (("kept", ",reasoning=true"), ("text", ",reasoning=true,reasoning_text=true"), ("dropped", "")):
         (tmp_path / name).mkdir()
         monkeypatch.chdir(tmp_path / name)
         stub = Thinking()
@@ -327,7 +335,12 @@ def test_the_reasoning_is_kept_in_the_conversation_only_when_the_run_keeps_it(tm
         asyncio.run(harness.run(sync=True))
         turns = [turn for game in _state(harness, EPOCHS)["games"] for turn in game["turns"]]
         raws = [raw for prompt in seen for role, _, raw in prompt if role == "assistant"]
-        if options:
+        if name == "text":
+            # the reasoning is in the checkpoint as before, but in the conversation it is text in front of the answer and no message carries it as a reasoning field
+            assert all(turn["reasoning"].startswith("thought ") for turn in turns) and raws and all(raw is None for raw in raws)
+            answers = [content for prompt in seen for role, content, _ in prompt if role == "assistant"]
+            assert answers and all(content.startswith("Reasoning:\nthought ") and "\n\n" in content for content in answers)
+        elif options:
             # every answer of the history carries its own reasoning, in the conversation and in the checkpoint; it is part of what the limit counts
             assert all(turn["reasoning"].startswith("thought ") for turn in turns) and raws and all(raw and raw["reasoning"].startswith("thought ") for raw in raws)
         else:

@@ -76,7 +76,7 @@ class RunHistoryPlayer(LearnablePlayer[RunUpdate]):
         kept = buffer[start:]
         # the notice to the model, when the start was cut and the run tells it
         cut = notice(start, len(buffer) - 1) if config.tell and start > 0 else ""
-        sent = messages(kept, instructions, cut)
+        sent = messages(kept, instructions, cut, config.reasoning_text)
 
         # one seed per move from the player's stream; an unseeded game sends none
         seed = int(self.rng.integers(SEED_LIMIT)) if self.seeded else None
