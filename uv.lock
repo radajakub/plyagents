@@ -1260,7 +1260,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "plybench", extras = ["api", "viz", "store"], specifier = ">=5.6.1,<6" },
+    { name = "plybench", extras = ["api", "viz", "store"], specifier = ">=5.7.0,<6" },
     { name = "plyllm", specifier = ">=1.10.0,<2" },
 ]
 
@@ -1273,7 +1273,7 @@ dev = [
 
 [[package]]
 name = "plybench"
-version = "5.6.1"
+version = "5.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "clankers" },
@@ -1285,9 +1285,9 @@ dependencies = [
     { name = "scipy" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/04/c2/ece6b1c7dc7214652adfaf690ec03de3a8e34cfc20a88c4da0f4ecad8cc6/plybench-5.6.1.tar.gz", hash = "sha256:475741223bc0bc36395d84e89167249ed68ec1f8fb88572f79d2b78791c961e0", size = 468823, upload-time = "2026-12-14T15:55:47.078Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2b/fb/cd7aa06c70eff8344c542ac938db91a5f0da34a3592d087d588ead664932/plybench-5.7.0.tar.gz", hash = "sha256:36a58f0b87dd1335fac7246075395cb43cac9df1c8dc53026b8c77e9e3eb2146", size = 475425, upload-time = "2026-12-15T15:35:50.026Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a4/c4/ed31d532efd358ccbcac3d174c3a2eb7a7d75ab5c4ad6a0ad395d8d6218e/plybench-5.6.1-py3-none-any.whl", hash = "sha256:b2a7ccb685e3df9d830c2a325199783e5684876cea594b32241b72030f6d3d6c", size = 267858, upload-time = "2026-12-14T15:55:45.817Z" },
+    { url = "https://files.pythonhosted.org/packages/46/4c/e0d27e3968ac0a73e208d88b672504bc3316721fce87c6a73a6d2f8e9327/plybench-5.7.0-py3-none-any.whl", hash = "sha256:0b2866a7f196f0520b2df6734f315c0fc1b0750ad8ed31224a48e1d9673c40d0", size = 273289, upload-time = "2026-12-15T15:35:48.451Z" },
 ]
 
 [package.optional-dependencies]
