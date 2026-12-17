@@ -10,6 +10,9 @@ dependencies = [
     "plyllm>=1.10.0,<2",
 ]
 
+[project.scripts]
+plyagents-testbed = "plyagents.testbed.cli:main"
+
 [project.entry-points."plybench.players"]
 textrl = "plyagents.textrl.register:register_players"
 llmrun = "plyagents.llmrun.register:register_players"
