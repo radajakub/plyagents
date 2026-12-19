@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +8,8 @@ from plybench.trackers.llm_call import LLMCall
 from plybench.utils.seed import derive_seed
 from plyllm import LLM
 
-from plyagents.testbed.cells import Cell, Draw, Writes, sample_path
+from plyagents.testbed import records
+from plyagents.testbed.cells import Cell, Draw, Writes, read_sample
 from plyagents.textrl.apply.build import APPLIES
 from plyagents.textrl.configs.components import Services
 from plyagents.textrl.schedulers.build import SCHEDULERS
@@ -41,17 +41,18 @@ async def loop_written_entry(llm: LLM, out: Path, cell: Cell, draw: Draw) -> tup
     # (both saved with its sample); a failed move earned nothing, so the entry stays. Returns the entry (None: empty) and the write (None: no write)
     if draw.sample == 0:
         return None, None
-    records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
-    before = records[-1]
+    saved = [read_sample(out, cell, draw.at(k)) for k in range(draw.sample)]
+    before = saved[-1]
     if before["loop"]["earned"] is None:
         return before["notes"], None
-    index = sum(record["loop"]["earned"] is not None for record in records[:-1])
+    index = sum(record["loop"]["earned"] is not None for record in saved[:-1])
     entry, write = await write_loop_lesson(llm, cell, draw, before["notes"] or "", before["loop"]["earned"], index)
     return entry or None, write
 
 
-def entry_path(out: Path, cell: Cell) -> Path:
-    return out / cell.name / "entry.json"
+def read_entry(out: Path, cell: Cell) -> dict[str, Any] | None:
+    # the saved entry of a cell with writes (records.py), None when there is none
+    return records.get(out, cell.name, "entry.json")
 
 
 def apply_model(writes: Writes) -> str | None:
@@ -62,16 +63,15 @@ def apply_model(writes: Writes) -> str | None:
 
 async def build_entry(llm: LLM, cell: Cell, writes: Writes, out: Path, save: bool = True) -> str:
     # the cell's entry: the saved one when there is one (made with the same settings), else written now and, with save, saved
-    path = entry_path(out, cell)
-    if path.exists():
-        saved = json.loads(path.read_text())
+    saved = read_entry(out, cell)
+    if saved is not None:
         if saved["settings"] != writes.settings():
-            raise SystemExit(f"{path} was made with other settings ({saved['settings']}), not {writes.settings()}; use another --out")
+            raise SystemExit(f"the entry of {cell.name} in {out} was made with other settings ({saved['settings']}), not {writes.settings()}; use another --out")
         return saved["entry"]
     services = Services(llm, lambda game: False)
     apply = APPLIES.build(APPLIES.config(writes.apply), services)
     scheduler = SCHEDULERS.build(SCHEDULERS.config(writes.scheduler), services)
-    entry, records = "", []
+    entry, written_records = "", []
     for index, start in enumerate(range(0, len(writes.lessons), writes.batch)):
         # one write per batch: its lessons together (the last batch may be shorter); the lessons already written are the ones the notes summarize
         batch = writes.lessons[start : start + writes.batch]
@@ -82,9 +82,8 @@ async def build_entry(llm: LLM, cell: Cell, writes: Writes, out: Path, save: boo
         written = await apply.merge(cell.name, entry, batch, alpha, writes.budget, calls, "apply", steps, start)
         record = {"old": entry} | ({"lesson": batch[0]} if writes.batch == 1 else {"lessons": list(batch)})
         record |= {"alpha": alpha, "kept": written.compressed, "new": written.new, "cut": written.cut, "changed": written.changed}
-        records.append(record | {"calls": [call.to_dict() for call in recorded]})
+        written_records.append(record | {"calls": [call.to_dict() for call in recorded]})
         entry = written.new
     if save:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"settings": writes.settings(), "entry": entry, "writes": records, "provenance": provenance(["plyagents"])}, indent=1))
+        records.put(out, {"settings": writes.settings(), "entry": entry, "writes": written_records, "provenance": provenance(["plyagents"])}, cell.name, "entry.json")
     return entry

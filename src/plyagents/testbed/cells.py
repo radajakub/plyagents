@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +8,7 @@ from typing import Any
 import numpy as np
 from plybench.utils.seed import derive_seed
 
+from plyagents.testbed import records
 from plyagents.textrl.apply.base import SEPARATOR
 
 
@@ -203,16 +203,22 @@ class Draw:
         return Draw(self.replicate, sample, self.samples, self.replicates, self.offset)
 
 
-def sample_path(out: Path, cell: Cell, draw: Draw) -> Path:
-    folder = out / cell.name / (f"replicate_{draw.replicate}" if draw.replicates > 1 else "")
-    return folder / f"sample_{draw.sample}.json"
+def sample_parts(cell: Cell, draw: Draw) -> tuple[str, ...]:
+    # where a sample is kept in its run folder (see records.py)
+    return (cell.name, *((f"replicate_{draw.replicate}",) if draw.replicates > 1 else ()), f"sample_{draw.sample}.json")
+
+
+def read_sample(out: Path, cell: Cell, draw: Draw) -> dict[str, Any]:
+    record = records.get(out, *sample_parts(cell, draw))
+    if record is None:
+        raise FileNotFoundError(f"no sample {'/'.join(sample_parts(cell, draw))} in {out}")
+    return record
 
 
 def read_runs(results: Path) -> dict[str, dict[int, list[dict[str, Any]]]]:
     # the samples saved under results, read back: cell -> replicate -> its samples in game order
     runs: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
-    for path in results.glob("*/**/sample_*.json"):
-        record = json.loads(path.read_text())
+    for record in records.samples(results):
         runs[record["cell"]][record.get("replicate", 0)].append(record)
     for replicates in runs.values():
         for samples in replicates.values():
@@ -228,8 +234,8 @@ def earlier_presses(out: Path, cell: Cell, draw: Draw) -> list[Press]:
     # the saved samples before this one in its replicate, in order; a failed move (no action) is left out, as no button was pressed
     if not cell.sequential:
         return []
-    records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
-    return [(record["action"], record.get("outcome")) for record in records if record["action"] is not None]
+    saved = [read_sample(out, cell, draw.at(k)) for k in range(draw.sample)]
+    return [(record["action"], record.get("outcome")) for record in saved if record["action"] is not None]
 
 
 def loop_entry(out: Path, cell: Cell, draw: Draw) -> str | None:
@@ -237,5 +243,5 @@ def loop_entry(out: Path, cell: Cell, draw: Draw) -> str | None:
     # appends after SEPARATOR); a failed move earns none. None: no loop, or nothing earned yet (the empty entry)
     if cell.loop is None:
         return None
-    records = [json.loads(sample_path(out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
-    return SEPARATOR.join(record["loop"]["earned"] for record in records if record["loop"]["earned"] is not None) or None
+    saved = [read_sample(out, cell, draw.at(k)) for k in range(draw.sample)]
+    return SEPARATOR.join(record["loop"]["earned"] for record in saved if record["loop"]["earned"] is not None) or None

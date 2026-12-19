@@ -81,6 +81,7 @@ from plybench.app import PlyBench
 from plybench.core.minimax import AVQCache, load_or_solve
 from plyllm import LLMConfig
 
+from plyagents.testbed import records as stored
 from plyagents.testbed.states import lessons, without_answer
 from plyagents.testbed.stats import difference, interval
 from plyagents.textrl.apply.base import SEPARATOR
@@ -153,8 +154,7 @@ def read_samples(results: Path) -> dict[str, list[dict[str, Any]]]:
     # cell -> its samples
     cells: dict[str, list[dict[str, Any]]] = defaultdict(list)
     # a loop's samples sit in replicate folders (<cell>/replicate_<r>/sample_<k>.json)
-    for path in results.glob("*/**/sample_*.json"):
-        record = json.loads(path.read_text())
+    for record in stored.samples(results):
         cells[record["cell"]].append(record)
     return cells
 
@@ -469,10 +469,10 @@ def analyse(args: argparse.Namespace) -> None:
                     missing += 1
                     continue
                 records[(name, memory)], specs[(name, memory)] = cell, setup
-                entry = results / f"{name}_{memory}_{LEVEL}" / "entry.json"
-                if "writes" in setup and entry.exists():
+                entry = stored.get(results, f"{name}_{memory}_{LEVEL}", "entry.json")
+                if "writes" in setup and entry is not None:
                     # the entry the Apply built (mem-6), for the lines it still holds
-                    specs[(name, memory)] = setup | {"entry": json.loads(entry.read_text())["entry"]}
+                    specs[(name, memory)] = setup | {"entry": entry["entry"]}
     if missing:
         print(f"{missing} cells not complete: left out")
     present = [memory for memory in MEMORIES + EXTRA if any(m == memory for _, m in records)]

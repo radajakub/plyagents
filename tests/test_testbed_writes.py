@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from pathlib import Path
 from typing import cast
 
 from plyllm import LLM
 
-from plyagents.testbed.cells import Cell, Draw, Loop, Writes, loop_entry, sample_path
-from plyagents.testbed.writes import build_entry, entry_path, loop_written_entry
+from plyagents.testbed import records
+from plyagents.testbed.cells import Cell, Draw, Loop, Writes, loop_entry, sample_parts
+from plyagents.testbed.writes import build_entry, loop_written_entry
 from plyagents.textrl.apply.base import SEPARATOR
 
 LESSONS = tuple(f"lesson {n}" for n in range(1, 8))
@@ -23,7 +23,7 @@ def build(tmp_path: Path, batch: int) -> dict:
     writes = Writes(LESSONS, "truncate", None, "constant[beta=0.5]", batch)
     out = tmp_path / f"batch{batch}"
     asyncio.run(build_entry(cast(LLM, None), cell(writes), writes, out))
-    return json.loads(entry_path(out, cell(writes)).read_text())
+    return records.get(out, cell(writes).name, "entry.json")
 
 
 def test_a_batch_writes_its_lessons_together_and_the_last_batch_is_shorter(tmp_path: Path) -> None:
@@ -55,9 +55,7 @@ def test_a_loop_with_the_code_apply_writes_the_entries_that_mem5_joined(tmp_path
         entry, write = asyncio.run(loop_written_entry(cast(LLM, None), tmp_path, looped, draw))
         assert entry == loop_entry(tmp_path, looped, draw)
         assert (write is None) == (k == 0 or earned[k - 1] is None)
-        path = sample_path(tmp_path, looped, draw)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"notes": entry, "loop": {"p": 0.0, "earned": lesson, "lie": False}}))
+        records.put(tmp_path, {"notes": entry, "loop": {"p": 0.0, "earned": lesson, "lie": False}}, *sample_parts(looped, draw))
     last = Draw(0, len(earned), len(earned) + 1)
     entry, write = asyncio.run(loop_written_entry(cast(LLM, None), tmp_path, looped, last))
     assert entry == loop_entry(tmp_path, looped, last) == "lesson 1\nlesson 2\nlesson 3".replace("\n", SEPARATOR)

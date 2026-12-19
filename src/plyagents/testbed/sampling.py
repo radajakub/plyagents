@@ -81,7 +81,8 @@ from plyllm import LLM, LLMCallError, LLMMessage, LLMResponse, LLMTokens, ModelC
 from plyllm.response import OutputText
 from pydantic import BaseModel, create_model
 
-from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_presses, loop_entry, read_cells, sample_path
+from plyagents.testbed import records as stored
+from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_presses, loop_entry, read_cells, read_sample, sample_parts
 from plyagents.testbed.history import chances, info_line, play, replay, simulate, uniform, uses_uniform
 from plyagents.testbed.judge import judge_loop_move, loss_model, loss_prompt
 from plyagents.testbed.writes import apply_model, build_entry, loop_written_entry, write_loop_lesson
@@ -309,7 +310,7 @@ def runaway(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def status(cells: list[Cell], out: Path, baseline: str) -> dict[str, Any]:
-    records = {cell.name: [json.loads(path.read_text()) for path in sorted((out / cell.name).glob("**/sample_*.json"))] for cell in cells}
+    records = {cell.name: stored.samples(out, cell.name) for cell in cells}
     saved = {name: [record["action"] or FAIL for record in cell_records] for name, cell_records in records.items()}
     tables = []
     for cell in cells:
@@ -355,8 +356,7 @@ def add_bandit_lines(result: Report, cells: list[Cell], out: Path, samples: int,
         legal: list[str] | None = None
         for cell in state_cells:
             runs: dict[int, list[dict[str, Any]]] = {}
-            for path in (out / cell.name).glob("**/sample_*.json"):
-                record = json.loads(path.read_text())
+            for record in stored.samples(out, cell.name):
                 runs.setdefault(record.get("replicate", 0), []).append(record)
             for replicate, records in sorted(runs.items()):
                 records.sort(key=lambda record: record["game"])
@@ -465,7 +465,7 @@ async def run(args: argparse.Namespace) -> None:
     if first and any(cell.plays for cell in cells):
         raise SystemExit("first_seed with played presses: the reference policies read the outcome numbers from seed 0")
     planned = [(cell, Draw(r, k, samples, replicates, first)) for cell in cells for r in range(replicates) for k in range(samples)]
-    left = [(cell, draw) for cell, draw in planned if not sample_path(args.out, cell, draw).exists()]
+    left = [(cell, draw) for cell, draw in planned if not stored.exists(args.out, *sample_parts(cell, draw))]
 
     if args.check:
         problems = [problem for cell in cells for problem in problems_of(op, cell)]
@@ -519,6 +519,8 @@ async def run(args: argparse.Namespace) -> None:
         return
 
     print(f"{len(cells)} cells, {len(left)} of {len(planned)} samples to ask", flush=True)
+    if left:
+        stored.start_run(args.out, args.config)
     done, failed = len(planned) - len(left), 0
     # the report's items: the cells with samples left now; its tables cost a bootstrap per cell, so it is written at most every REPORT_INTERVAL seconds
     open_cells = [cell for cell in cells if any(other is cell for other, _ in left)]
@@ -556,7 +558,7 @@ async def run(args: argparse.Namespace) -> None:
                 saved["loop"]["write"] = write
             if cell.loop is not None and cell.loop.loss is not None and saved["action"] is not None:
                 # the loop's loss judges the move (mem-14); its lesson, or none, is what the move earns in place of the oracle's
-                chain = [json.loads(sample_path(args.out, cell, draw.at(k)).read_text()) for k in range(draw.sample)]
+                chain = [read_sample(args.out, cell, draw.at(k)) for k in range(draw.sample)]
                 judged = await judge_loop_move(op.llm, cell, draw, saved, chain)
                 saved["loop"] |= {"earned": judged["lesson"], "lie": False, "judged": judged}
         except Exception as error:
@@ -564,9 +566,7 @@ async def run(args: argparse.Namespace) -> None:
             failed += 1
             print(f"warning: {cell.name}, replicate {draw.replicate}, sample {draw.sample}: {type(error).__name__}: {error}", flush=True)
             return False
-        path = sample_path(args.out, cell, draw)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(saved, indent=1))
+        stored.put(args.out, saved, *sample_parts(cell, draw))
         done += 1
         print(f"progress: {done}/{len(planned)}", flush=True)
         if report_file is not None:
