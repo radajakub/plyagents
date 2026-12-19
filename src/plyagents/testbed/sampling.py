@@ -465,7 +465,8 @@ async def run(args: argparse.Namespace) -> None:
     if first and any(cell.plays for cell in cells):
         raise SystemExit("first_seed with played presses: the reference policies read the outcome numbers from seed 0")
     planned = [(cell, Draw(r, k, samples, replicates, first)) for cell in cells for r in range(replicates) for k in range(samples)]
-    left = [(cell, draw) for cell, draw in planned if not stored.exists(args.out, *sample_parts(cell, draw))]
+    saved = stored.keys(args.out)
+    left = [(cell, draw) for cell, draw in planned if "/".join(sample_parts(cell, draw)) not in saved]
 
     if args.check:
         problems = [problem for cell in cells for problem in problems_of(op, cell)]

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import UTC, datetime
@@ -28,8 +29,10 @@ SAMPLE = re.compile(r"sample_\d+\.json")
 def run_store(out: Path) -> tuple[Store, str]:
     # the store of a run and the key prefix of its folder ("" for the root of a store)
     current = store()
+    # the path as written, not resolved: analysis/ and results/ are links into plydata, and the key is the path inside the repository
+    absolute = Path(os.path.normpath(out.absolute()))
     try:
-        prefix = out.resolve().relative_to(Path.cwd().resolve()).as_posix()
+        prefix = absolute.relative_to(Path.cwd()).as_posix()
     except ValueError:
         if not isinstance(current, FileStore):
             raise SystemExit(f"{out} is outside the working directory: a run folder is a key of the store, so it must be inside the repository") from None
@@ -57,6 +60,13 @@ def put(out: Path, value: Any, *parts: str) -> None:
     current.put(_key(prefix, parts), value)
 
 
+def keys(out: Path) -> set[str]:
+    # every record of the run, as keys relative to its folder: one query to see which samples are saved
+    current, prefix = run_store(out)
+    start = len(prefix) + 1 if prefix else 0
+    return {key[start:] for key in current.keys(prefix)}
+
+
 def samples(out: Path, cell: str | None = None) -> list[dict[str, Any]]:
     # the saved samples of a cell, or of every cell (each in a folder of the run: a sample directly in the run folder is not one), in key order
     current, prefix = run_store(out)
@@ -71,7 +81,7 @@ def start_run(out: Path, config: Path) -> None:
     current, prefix = run_store(out)
     text = config.read_bytes()
     digest = hashlib.sha256(text).hexdigest()
-    # a check, not a catch: plybench's FileStore and plystore's stores raise different exceptions for a record that is there
+    # a check, not a catch: older plybench and plystore releases raise exceptions with no shared base for a record that is there
     if not current.exists(_key(prefix, ("config", f"{digest}.json"))):
         current.put(_key(prefix, ("config", f"{digest}.json")), json.loads(text))
     current.append(

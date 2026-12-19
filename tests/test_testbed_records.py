@@ -12,7 +12,7 @@ from plystore import DocumentExists, MemoryStore
 
 from plyagents.testbed import records
 from plyagents.testbed.cells import Cell, Draw, read_runs, read_sample, sample_parts
-from plyagents.testbed.sampling import status
+from plyagents.testbed.sampling import FAIL, status
 
 CELL = Cell("s", "M0", "L0", "state_bandit:game=tic_tac_toe,path=0;3;1;4", (), "textrl", None)
 OUT = Path("analysis/run")
@@ -62,8 +62,25 @@ def test_a_sample_is_written_once_and_a_missing_one_is_an_error(where: str):
 
 def test_status_reads_the_samples_of_every_cell(where: str):
     save([Draw(0, k, 3) for k in range(3)])
-    table = status([CELL], OUT, "L0")
-    assert table["cells"][0]["cell"] == CELL.name
+    row = status([CELL], OUT, "L0")["cells"][0]
+    assert row["cell"] == CELL.name and row["samples"] == 3 and set(row["shares"]) == {"<a>", FAIL}
+    assert records.keys(OUT) == {f"{CELL.name}/sample_{k}.json" for k in range(3)}
+
+
+def test_a_run_folder_under_a_data_link_keeps_the_key_of_its_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # analysis/ is a link into plydata: the key is the path in the repository, not the path the link points to
+    repo, data = tmp_path / "repo", tmp_path / "plydata"
+    (data / "analysis").mkdir(parents=True)
+    repo.mkdir()
+    (repo / "analysis").symlink_to(data / "analysis")
+    monkeypatch.chdir(repo)
+    use_store(MemoryStore())
+    try:
+        assert records.run_store(Path("analysis/run"))[1] == "analysis/run"
+        records.put(Path("analysis/run"), {"a": 1}, CELL.name, "sample_0.json")
+        assert records.samples(Path("analysis/run")) == [{"a": 1}]
+    finally:
+        use_store(None)
 
 
 def test_every_start_is_a_line_of_run_jsonl_and_a_config_is_kept_once(where: str, tmp_path: Path):
