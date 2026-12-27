@@ -17,7 +17,7 @@ from scripted import ScriptedLLM
 
 from plyagents.textrl.configs.components import ComponentConfig
 from plyagents.textrl.configs.model import ModelSpec
-from plyagents.textrl.enums import ActorLossType, CriticLossType, TargetType
+from plyagents.textrl.enums import ActorLossPrompt, ActorLossType, CriticLossType, TargetType
 from plyagents.textrl.losses.build import ACTOR_LOSSES, CRITIC_LOSSES
 from plyagents.textrl.losses.llm_actor import LLMActorLoss, LLMActorLossParams
 from plyagents.textrl.losses.llm_critic import LLMCriticLoss, LLMCriticLossParams
@@ -313,3 +313,31 @@ def test_the_collections_build_the_losses_and_need_a_model(services):
     assert ACTOR_LOSSES.config("none") == ComponentConfig(ActorLossType.NONE, ACTOR_LOSSES.config("none").params)
     with pytest.raises(ValueError, match="needs a model"):
         CRITIC_LOSSES.build(CRITIC_LOSSES.config("llm"), services)
+
+
+def test_actor_loss_factual_prompt_round_trips_and_requests_move_and_outcome_without_advice(stub_calls):
+    default_params = TextRLParams.from_string(f"actor=llm[model={M}],actor_loss=llm[model={M},inputs=outcome]")
+    assert isinstance(default_params.actor_loss.params, LLMActorLossParams)
+    assert default_params.actor_loss.params.prompt is ActorLossPrompt.DEFAULT
+    assert "prompt" not in default_params.to_string()
+
+    spec = f"actor=llm[model={M}],actor_loss=llm[model={M},lesson_chars=150,inputs=outcome,prompt=factual]"
+    params = TextRLParams.from_string(spec)
+    assert isinstance(params.actor_loss.params, LLMActorLossParams)
+    assert params.actor_loss.params.prompt is ActorLossPrompt.FACTUAL
+    assert TextRLParams.from_string(params.to_string()) == params
+    assert "prompt-factual" in params.path_suffix
+
+    with pytest.raises(ValueError, match="Invalid llm actor_loss prompt"):
+        TextRLParams.from_string(f"actor=llm[model={M}],actor_loss=llm[model={M},inputs=outcome,prompt=bogus]")
+
+    calls, _, recorded = stub_calls([_judged("neutral", "Playing <a> led to a win in this game.")])
+    loss = LLMActorLoss(MODEL, 150, {"outcome"}, prompt=ActorLossPrompt.FACTUAL)
+    steps = [TextRLStep("situation one", "<a>", 0, "s1", legal=("<a>", "<b>"))]
+    given = asyncio.run(loss.give(steps, [Assessment(None, "")], 1.0, {}, calls))
+    assert given.verdicts == [StepFeedback("neutral", "fine", "Playing <a> led to a win in this game.")]
+    assert len(recorded) == 1
+    sys_msg, usr_msg = recorded[0].system_message, recorded[0].prompt_message
+    assert "without giving strategy advice" in sys_msg and "guessing how many games" in sys_msg
+    assert "Always write a short factual lesson" in usr_msg and "give no lesson" not in usr_msg
+    assert "at most 150 characters" in usr_msg and "Outcome for the agent: +1" in usr_msg

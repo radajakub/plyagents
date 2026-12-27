@@ -20,7 +20,8 @@ from plyagents.textrl.utils.calls import Calls
 # the loop's loss (mem-14): the real actor loss of TextRL judges the move a loop sample played, in place of the oracle's lesson, and its lesson is
 # what the move earns. The loss sees the step alone (no critic), the outcome of the game continued with best play from the move (its value under best
 # play, read from the oracle's lesson of the move in the config, so no solver), and with inputs=history the moves played in the chain's earlier rounds
-# and their outcomes, counted as training counts them. The oracle's grade of the same move is saved beside the loss's, so its errors can be counted
+# and their outcomes, counted as training counts them. The oracle's grade of the same move is saved beside the loss's, so its errors can be counted.
+# With the oracle critic (mem-15, a diagnostic, not a learner) the loss is also shown the value under best play of every legal move (inputs=q)
 
 RESULTS = {"wins": 1.0, "draws": 0.0, "loses": -1.0}
 ORACLE = re.compile(r"^\S+ (is a best move|was a mistake|was a dubious move) here: with best play it (wins|draws|loses)\.")
@@ -45,6 +46,19 @@ def loop_history(earlier: list[dict[str, Any]], lessons: dict[str, str]) -> KeyC
     return counts
 
 
+def loop_assessment(cell: Cell, step: TextRLStep) -> Assessment:
+    # what the critic says of the step: nothing without a critic (mem-14); the oracle critic (mem-15) gives every legal move's value under best play,
+    # aligned with the step's legal moves, and the state's value (the best of them)
+    assert cell.loop is not None
+    if cell.loop.critic is None:
+        return Assessment(None, "")
+    if cell.loop.critic != "oracle":
+        raise ValueError(f"unknown loop critic {cell.loop.critic!r}; known: oracle")
+    lessons = dict(cell.loop.lessons)
+    values = tuple(oracle_verdict(lessons[action])[1] for action in step.legal)
+    return Assessment(max(values), "", values)
+
+
 def loss_model(loss: str) -> str | None:
     # the model the loop's loss calls, for the plan, written as the players' models are
     model = getattr(ACTOR_LOSSES.config(loss).params, "model", None)
@@ -58,7 +72,7 @@ def loss_prompt(llm: LLM, cell: Cell, saved: dict[str, Any], earlier: list[dict[
     loss = ACTOR_LOSSES.build(ACTOR_LOSSES.config(cell.loop.loss), Services(llm, lambda game: False))
     assert isinstance(loss, LLMActorLoss), f"the loop's loss {cell.loop.loss!r} is not the LLM actor loss"
     step, lessons = TextRLStep.from_dict(saved["step"]), dict(cell.loop.lessons)
-    outcome, assessments = oracle_verdict(lessons[saved["action"]])[1], [Assessment(None, "")]
+    outcome, assessments = oracle_verdict(lessons[saved["action"]])[1], [loop_assessment(cell, step)]
     history = {step.key: loop_history(earlier, lessons)}
     return loss.system_prompt(assessments) + "\n\n" + loss.step_prompt(0, [step], assessments, outcome, history)
 
@@ -74,14 +88,20 @@ async def judge_loop_move(llm: LLM, cell: Cell, draw: Draw, saved: dict[str, Any
     counts = loop_history(earlier, lessons)
     recorded: list[LLMCall] = []
     calls = Calls(llm, derive_seed(cell.name, draw.replicate, "loss", draw.sample), recorded.append)
-    given = await loss.give([step], [Assessment(None, "")], outcome, {step.key: counts}, calls)
+    assessment = loop_assessment(cell, step)
+    given = await loss.give([step], [assessment], outcome, {step.key: counts}, calls)
     verdict = given.verdicts[0]
-    return {
-        "grade": verdict.grade,
-        "reason": verdict.reason,
-        "lesson": verdict.lesson or None,
-        "oracle_grade": grade,
-        "outcome": outcome,
-        "history": history_text(counts),
-        "calls": [call.to_dict() for call in recorded],
-    }
+    # the critic's values shown, only with a critic, so a mem-14 record keeps its fields
+    critic = {"critic": dict(zip(step.legal, assessment.action_values, strict=True))} if assessment.action_values is not None else {}
+    return (
+        {
+            "grade": verdict.grade,
+            "reason": verdict.reason,
+            "lesson": verdict.lesson or None,
+            "oracle_grade": grade,
+            "outcome": outcome,
+            "history": history_text(counts),
+        }
+        | critic
+        | {"calls": [call.to_dict() for call in recorded]}
+    )

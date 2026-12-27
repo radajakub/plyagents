@@ -85,6 +85,7 @@ from plyagents.testbed import records as stored
 from plyagents.testbed.states import lessons, without_answer
 from plyagents.testbed.stats import difference, interval
 from plyagents.textrl.apply.base import SEPARATOR
+from plyagents.textrl.losses.build import ACTOR_LOSSES
 
 # the actor of the prior pass unless --actor names another; the memory pass takes the prior pass's, so the two passes ask the same model
 ACTOR = "llm[model=gemini:gemini-3.5-flash-lite[thinking_enabled=True]{options}]"
@@ -273,6 +274,10 @@ def memories(args: argparse.Namespace) -> None:
 
 def loop(args: argparse.Namespace) -> None:
     # the closed-loop pass (mem-5): per state, the lesson each legal move earns and its lies, one memory per p; testbed sample runs the loop
+    # the oracle critic (mem-15) gives the loss the values of the moves, which it reads only with inputs=q; q without a critic fails at the first call
+    shown = getattr(ACTOR_LOSSES.config(args.loss).params, "shown", set()) if args.loss else set()
+    if args.oracle_critic != ("q" in shown):
+        raise SystemExit("--oracle-critic goes with a --loss with inputs=...+q, and inputs=q needs --oracle-critic")
     op = PlyBench(LLMConfig())
     prior_config = json.loads(args.prior.read_text())
     earlier = json.loads(args.states_from.read_text())
@@ -294,7 +299,8 @@ def loop(args: argparse.Namespace) -> None:
             apply = {} if arm == "none" else {"apply": f"{base}[model={args.compress_model}" + (f",prompt={prompt}" if prompt else "") + "]", "scheduler": args.scheduler}
             # with a loss (mem-14) the loss writes each lesson in place of the oracle's (p is then the lies' share on top of it, 0 for mem-14):
             # loop<p>_<arm>_loss, or loop<p>_loss with the lessons appended
-            loss = {"loss": args.loss} if args.loss else {}
+            # the critic only when given, so the mem-14 config rebuilds unchanged; the memory keeps mem-14's name, so the seeds of the cells are its seeds
+            loss = ({"loss": args.loss} if args.loss else {}) | ({"critic": "oracle"} if args.oracle_critic else {})
             for p in args.p:
                 setup = {"p": p, "lessons": {x: texts[x] for x in sorted(numbers)}, "lies": lies} | apply | loss
                 tag = "_".join(part for part in ("" if arm == "none" else arm, "loss" if args.loss else "") if part)
@@ -304,6 +310,7 @@ def loop(args: argparse.Namespace) -> None:
     # the arms only when an LLM Apply is among them, so the mem-5 config (no arms) rebuilds unchanged; the loss only when given (mem-13 unchanged)
     meta |= {"arms": list(args.arms), "scheduler": args.scheduler, "compress_model": args.compress_model} if args.arms != ["none"] else {}
     meta |= {"loss": args.loss} if args.loss else {}
+    meta |= {"oracle_critic": True} if args.oracle_critic else {}
     out = config(states, args.rounds, args.first_seed, meta, prior_config["actor"]) | {"replicates": args.chains}
     args.out.write_text(json.dumps(out, indent=1) + "\n")
     print(f"{len(states)} states, p {list(args.p)}, {args.chains} chains of {args.rounds} rounds each; wrote {args.out}")
@@ -757,6 +764,7 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     four.add_argument("--scheduler", default="constant[beta=0.5]", help="the step of each write of an LLM Apply")
     four.add_argument("--compress-model", default="gemini:gemini-3.5-flash-lite[thinking_enabled=True]", help="the model of the LLM Apply")
     four.add_argument("--loss", help="an actor loss that writes the lessons in place of the oracle (mem-14), e.g. llm[model=...,inputs=outcome+history]")
+    four.add_argument("--oracle-critic", action="store_true", help="show the loss every legal move's value under best play (mem-15, a diagnostic); needs inputs=...+q")
     four.add_argument("--first-seed", type=int, default=5000)
     four.add_argument("--out", type=Path, required=True)
     four.set_defaults(run=loop)

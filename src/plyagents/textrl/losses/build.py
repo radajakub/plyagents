@@ -56,7 +56,14 @@ ACTOR_LOSSES: Collection[ActorLossType, ActorLoss] = Collection(
         ActorLossType.ORACLE: ComponentSpec(NoParams, lambda params, services: OracleActorLoss()),
         ActorLossType.LLM: ComponentSpec(
             LLMActorLossParams,
-            lambda params, services: LLMActorLoss(require_model(params.model, "llm actor_loss", services), params.lesson_chars, params.shown, params.track, services.gamma),
+            lambda params, services: LLMActorLoss(
+                require_model(params.model, "llm actor_loss", services),
+                params.lesson_chars,
+                params.shown,
+                params.track,
+                services.gamma,
+                params.prompt,
+            ),
             needs=_llm_actor_loss_needs,
         ),
     },

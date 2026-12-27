@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from plyagents.textrl.configs.components import ComponentParams
 from plyagents.textrl.configs.model import ModelSpec
+from plyagents.textrl.enums import ActorLossPrompt
 from plyagents.textrl.losses.base import ActorLoss
 from plyagents.textrl.losses.inputs import (
     CHECKED,
@@ -66,6 +67,18 @@ GAME_PROMPT = (
     "The agent's moves in one game, in order. Each shows the situation as the agent saw it{shown}.\n\n"
     "{steps}{history}{outcome}\n\nFor every move give its step number, a grade ({grades}) and a short reason. " + LESSON
 )
+# prompt=factual: records the move played and the outcome it led to in this game without strategy advice or guessing prior game counts
+SYSTEM_FACTUAL = (
+    "You turn the moves an agent played in one game into short factual lessons from what happened. Each lesson records the move played in that"
+    " situation and the outcome it led to in this game, so the agent's notes can accumulate evidence over many games. State only what happened in"
+    " this game, without giving strategy advice, suggesting what to try next, or guessing how many games have been played."
+)
+LESSON_FACTUAL = "Always write a short factual lesson stating which move was played in this situation and what outcome it led to in this game{limit}."
+STEP_PROMPT_FACTUAL = "{step}\n\nGrade the move ({grades}) and give a short reason. " + LESSON_FACTUAL
+GAME_PROMPT_FACTUAL = (
+    "The agent's moves in one game, in order. Each shows the situation as the agent saw it{shown}.\n\n"
+    "{steps}{history}{outcome}\n\nFor every move give its step number, a grade ({grades}) and a short reason. " + LESSON_FACTUAL
+)
 # the TD target of the state-value critic after the last move: the game's end, whatever the inputs
 ENDED = "After this move the game ended. "
 
@@ -119,15 +132,21 @@ class LLMActorLossParams(ShownInputs, ComponentParams):
     inputs: str = NO_INPUTS
     # asks the lessons to keep track of the moves tried and how sure they are (TRACK)
     track: bool = False
+    # how the loss frames its lessons: default (advisory/comparative) or factual (move and outcome in this game)
+    prompt: ActorLossPrompt = ActorLossPrompt.DEFAULT
 
     @classmethod
     def from_string(cls, params_string: str) -> LLMActorLossParams:
-        options = read_options(params_string, {"model", "lesson_chars", "inputs", "track"}, "llm actor_loss")
+        options = read_options(params_string, {"model", "lesson_chars", "inputs", "track", "prompt"}, "llm actor_loss")
+        prompt = ActorLossPrompt.from_value(options.get("prompt", cls.prompt.value))
+        if prompt is None:
+            raise ValueError(f"Invalid llm actor_loss prompt {options['prompt']!r}; choose from {ActorLossPrompt.values()}")
         return cls(
             ModelSpec.from_string(options["model"]) if "model" in options else None,
             int(options["lesson_chars"]) if "lesson_chars" in options else None,
             read_inputs(options.get("inputs", cls.inputs)),
             to_bool(options.get("track", False)),
+            prompt,
         )
 
 
@@ -150,15 +169,26 @@ class LLMActorLoss(LLMLoss, ActorLoss):
     system = SYSTEM
     known = INPUTS
 
-    def __init__(self, model: ModelSpec, lesson_chars: int | None, inputs: set[str], track: bool = False, gamma: float = 1.0) -> None:
+    def __init__(
+        self,
+        model: ModelSpec,
+        lesson_chars: int | None,
+        inputs: set[str],
+        track: bool = False,
+        gamma: float = 1.0,
+        prompt: ActorLossPrompt = ActorLossPrompt.DEFAULT,
+    ) -> None:
         super().__init__(model, inputs, gamma)
         self.lesson_chars = lesson_chars
         self.track = track
+        self.prompt = prompt
 
     def asked(self, step: TextRLStep, assessment: Assessment, whole_game: bool) -> bool:
         return whole_game or step.action is not None
 
     def system_prompt(self, assessments: list[Assessment]) -> str:
+        if self.prompt is ActorLossPrompt.FACTUAL:
+            return SYSTEM_FACTUAL
         criticised = _criticised(assessments)
         moves = "q" in self.inputs or (criticised and any(assessment.moves for assessment in assessments))
         judged = {"estimand": estimand(moves, criticised or "delta" in self.inputs), "evidence": EVIDENCE if "history" in self.inputs else ""}
@@ -227,11 +257,13 @@ class LLMActorLoss(LLMLoss, ActorLoss):
         corrections: list[str | None] | None = None,
         shown: list[int] | None = None,
     ) -> str:
-        return STEP_PROMPT.format(step=self._step(index, steps, assessments, outcome, history, True, corrections or [], shown), **self._instructions())
+        template = STEP_PROMPT_FACTUAL if self.prompt is ActorLossPrompt.FACTUAL else STEP_PROMPT
+        return template.format(step=self._step(index, steps, assessments, outcome, history, True, corrections or [], shown), **self._instructions())
 
     def game_prompt(self, steps: list[TextRLStep], assessments: list[Assessment], outcome: float, history: Mapping[str, KeyCounts]) -> str:
         shown = "\n\n".join(self._step(index, steps, assessments, outcome, history, False, []) for index in range(len(steps)))
-        return GAME_PROMPT.format(
+        template = GAME_PROMPT_FACTUAL if self.prompt is ActorLossPrompt.FACTUAL else GAME_PROMPT
+        return template.format(
             shown=", the move it played and what the critic says of it" if _criticised(assessments) else " and the move it played",
             steps=shown,
             history=history_block(history, [step.key for step in steps]) if "history" in self.inputs else "",
@@ -251,4 +283,5 @@ class LLMActorLoss(LLMLoss, ActorLoss):
         limit = f", lessons of at most {self.lesson_chars} characters" if self.lesson_chars is not None else ""
         calls = "one call per game" if self.whole_game else "one call per step, shown that step alone"
         shown = "+".join(name for name in INPUTS if name in self.inputs) or NO_INPUTS
-        return f"{self.model.to_string()} grades every move by the critic's assessment, {calls}, also shown {shown}{limit}"
+        style = "; factual move-and-outcome lessons" if self.prompt is ActorLossPrompt.FACTUAL else ""
+        return f"{self.model.to_string()} grades every move by the critic's assessment, {calls}, also shown {shown}{limit}{style}"

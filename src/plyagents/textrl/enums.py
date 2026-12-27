@@ -122,6 +122,13 @@ class ActorLossType(ExtendedEnum):
     LLM = "llm"
 
 
+class ActorLossPrompt(ExtendedEnum):
+    # how the LLM actor loss frames its lessons: default (judges moves against alternatives and writes actionable advice, or no lesson);
+    # factual (records the move played and the outcome it led to in this game, without strategy advice or guessing prior game counts)
+    DEFAULT = "default"
+    FACTUAL = "factual"
+
+
 class CriticLossType(ExtendedEnum):
     # the critic's own loss F_Q (or F_V), configured by the TextRL option `critic_loss`
     NONE = "none"

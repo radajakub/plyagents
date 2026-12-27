@@ -135,6 +135,9 @@ TEXTS: dict[str, str] = {
     "actor_loss/llm/inputs=history": "The moves played in the same situation in earlier games and their results, counted by code (a control).",
     "actor_loss/llm/inputs=reasoning": "The actor's reasoning for the move.",
     "actor_loss/llm/track": "Asks each lesson to keep track of which moves were tried in the situation and how sure the lesson is.",
+    "actor_loss/llm/prompt": "How the actor loss frames its lessons.",
+    "actor_loss/llm/prompt=default": "Judges each move against its alternatives and writes actionable advice, or no lesson when evidence favours no move.",
+    "actor_loss/llm/prompt=factual": "Always writes a short factual lesson stating which move was played and what outcome it led to in this game, without strategy advice or guessing prior game counts.",
     # critic_loss
     "critic_loss": "F_Q (or F_V), the critic's own loss: checks the critic's assessment against a target and writes a note for the critic's memory.",
     "critic_loss/none": "No critic loss: the critic learns nothing unless the joint loss teaches it.",
@@ -341,6 +344,10 @@ SENTENCES: dict[str, tuple[Sentence, ...]] = {
     "backward/llm": (Sentence("SYSTEM", llm_backward.SYSTEM), Sentence("PROMPT", llm_backward.PROMPT, "one call per step with feedback")),
     "feedback/llm": (Sentence("SYSTEM", joint_loss.SYSTEM), Sentence("PROMPT", joint_loss.PROMPT)),
     "actor_loss/llm/track": (Sentence("TRACK", actor_loss.TRACK, "in the lesson request"),),
+    "actor_loss/llm/prompt=factual": (
+        Sentence("SYSTEM_FACTUAL", actor_loss.SYSTEM_FACTUAL, "the system message in place of SYSTEM / SYSTEM_ALONE"),
+        Sentence("LESSON_FACTUAL", actor_loss.LESSON_FACTUAL, "the lesson request in place of LESSON"),
+    ),
     "feedback/llm/track": (Sentence("TRACK", actor_loss.TRACK, "in the lesson request"),),
     "critic_loss/llm/target=mc": (Sentence("SAMPLE", critic_loss.SAMPLE),),
     "critic_loss/llm/target=critic": (Sentence("SAMPLE", critic_loss.SAMPLE),),

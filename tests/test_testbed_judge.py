@@ -8,7 +8,9 @@ import pytest
 from plyllm import LLM
 
 from plyagents.testbed.cells import Cell, Draw, Loop
-from plyagents.testbed.judge import judge_loop_move, loop_history, loss_prompt, oracle_verdict
+from plyagents.testbed.judge import judge_loop_move, loop_assessment, loop_history, loss_prompt, oracle_verdict
+from plyagents.textrl.model.assessment import Assessment
+from plyagents.textrl.model.step import TextRLStep
 
 # the loop's loss (mem-14): the outcome and the true grade come from the oracle's lessons in the config, the history from the chain's earlier samples
 LESSONS = {
@@ -19,8 +21,11 @@ LESSONS = {
 LOSS = "llm[model=metacentrum:gpt-oss-120b,inputs=outcome+history]"
 
 
-def cell() -> Cell:
-    return Cell("s", "loop0_loss", "E", "tictactoe:", (), "textrl", None, loop=Loop(0.0, tuple(LESSONS.items()), (), loss=LOSS))
+LOSS_Q = "llm[model=metacentrum:gpt-oss-120b,inputs=outcome+q+history]"
+
+
+def cell(loss: str = LOSS, critic: str | None = None) -> Cell:
+    return Cell("s", "loop0_loss", "E", "tictactoe:", (), "textrl", None, loop=Loop(0.0, tuple(LESSONS.items()), (), loss=loss, critic=critic))
 
 
 def sample(action: str | None) -> dict[str, Any]:
@@ -87,3 +92,32 @@ def test_the_analysis_counts_the_loss_errors_on_five_grades(capsys) -> None:
     assert "loss errors 0.50" in printed and "neutral or no grade 0.25" in printed and "no lesson 0.25" in printed
     # lessons naming another move: <b> (not best) after <a>, <a> (best) after <b>; errors on the prior's move <b> 1 of 2, on <a> 1 of 2
     assert "a best one 0.50 (n 2)" in printed and "errors on the prior's move 0.50 (n 2)" in printed and "graded good or strong 0.50 (n 2)" in printed
+
+
+def test_without_a_critic_the_loss_is_shown_no_assessment_and_the_record_has_no_critic(stub_calls) -> None:
+    step = TextRLStep.from_dict(sample("<a>")["step"])
+    assert loop_assessment(cell(), step) == Assessment(None, "")
+    _, stub, _ = stub_calls([json.dumps({"grade": "good", "reason": "drew", "lesson": "Keep <a>."})])
+    stub.available_providers = ()
+    judged = asyncio.run(judge_loop_move(cast(LLM, stub), cell(), Draw(0, 0, 16), sample("<a>"), []))
+    assert "critic" not in judged and "Critic's value" not in judged["calls"][0]["prompt_message"]
+
+
+def test_the_oracle_critic_shows_the_loss_every_legal_move_value_in_the_order_of_the_legal_moves(stub_calls) -> None:
+    # mem-15: the values under best play, read from the lessons; the system message judges against the critic's values (the Q estimand)
+    step = TextRLStep.from_dict(sample("<c>")["step"])
+    assert loop_assessment(cell(LOSS_Q, "oracle"), step) == Assessment(0.0, "", (0.0, -1.0, 0.0))
+    _, stub, _ = stub_calls([json.dumps({"grade": "dubious", "reason": "<a> is as good", "lesson": "Prefer <a>."})])
+    stub.available_providers = ()
+    judged = asyncio.run(judge_loop_move(cast(LLM, stub), cell(LOSS_Q, "oracle"), Draw(0, 0, 16), sample("<c>"), []))
+    assert judged["critic"] == {"<a>": 0.0, "<b>": -1.0, "<c>": 0.0}
+    call = judged["calls"][0]
+    assert "Critic's value of each move here: <a> +0.00, <b> -1.00, <c> +0.00." in call["prompt_message"]
+    assert "if the critic rates it higher than them" in call["system_message"]
+    shown = loss_prompt(cast(LLM, stub), cell(LOSS_Q, "oracle"), sample("<c>"), [])
+    assert "Critic's value of each move here: <a> +0.00, <b> -1.00, <c> +0.00." in shown
+
+
+def test_an_unknown_loop_critic_is_refused() -> None:
+    with pytest.raises(ValueError, match="unknown loop critic"):
+        loop_assessment(cell(LOSS_Q, "tabular"), TextRLStep.from_dict(sample("<a>")["step"]))
