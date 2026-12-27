@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,9 @@ from plybench.utils.seed import derive_seed
 
 from plyagents.testbed import records
 from plyagents.textrl.apply.base import SEPARATOR
+
+# the loop's epsilon exploration: epsilon[e=<probability in [0, 1]>]
+EPSILON = re.compile(r"epsilon\[e=(0(?:\.\d+)?|1(?:\.0+)?)\]")
 
 
 @dataclass(frozen=True)
@@ -24,12 +28,19 @@ class Loop:
     loss: str | None = None
     # the critic the loss is shown (mem-15): "oracle", the value of every legal move under best play, read from the lessons; None: no critic
     critic: str | None = None
+    # who picks the move played (mem-16): "etc", code plays every legal move once in the first rounds of a chain, then the actor; "epsilon[e=0.3]",
+    # code plays a uniformly drawn legal move with probability e in every round; None: the actor always. The actor is asked in every round either way
+    explore: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.explore is not None and self.explore != "etc" and EPSILON.fullmatch(self.explore) is None:
+            raise ValueError(f"unknown loop exploration {self.explore!r}; known: etc, epsilon[e=<probability>]")
 
     @classmethod
     def from_config(cls, setup: dict[str, Any]) -> Loop:
         lies = tuple((move, tuple(texts)) for move, texts in setup["lies"].items())
         scheduler = setup.get("scheduler", "constant[beta=0.5]")
-        return cls(float(setup["p"]), tuple(setup["lessons"].items()), lies, setup.get("apply"), scheduler, setup.get("loss"), setup.get("critic"))
+        return cls(float(setup["p"]), tuple(setup["lessons"].items()), lies, setup.get("apply"), scheduler, setup.get("loss"), setup.get("critic"), setup.get("explore"))
 
     def earned(self, draw: Draw, state: str, action: str) -> tuple[str, bool]:
         # the lesson the move earns, and whether it is a lie: one uniform number of the sample decides the lie, a second which one; seeded by the state
@@ -38,6 +49,19 @@ class Loop:
         lie, choice = rng.random() < self.p, rng.random()
         lies = dict(self.lies)[action]
         return (lies[int(choice * len(lies))], True) if lie and lies else (dict(self.lessons)[action], False)
+
+    def forced(self, draw: Draw, state: str, legal: list[str]) -> str | None:
+        # the move code plays in place of the actor this round, None: the actor's. Seeded by the state and the chain (etc: an order of the legal moves per
+        # chain) or the sample (epsilon), never by the cell's name, so arms of one state force the same moves
+        if self.explore is None:
+            return None
+        if self.explore == "etc":
+            order = np.random.default_rng(derive_seed(state, draw.replicate, "explore")).permutation(len(legal))
+            return legal[int(order[draw.sample])] if draw.sample < len(legal) else None
+        match = EPSILON.fullmatch(self.explore)
+        assert match is not None
+        rng = np.random.default_rng(derive_seed(draw.seed_index, state, "explore"))
+        return legal[int(rng.integers(len(legal)))] if rng.random() < float(match.group(1)) else None
 
 
 @dataclass(frozen=True)

@@ -34,6 +34,9 @@ presses (the reference policies read the outcome numbers from 0). A memory {"loo
 lesson given for it, or with probability p one of its lies (drawn from the state and the sample's seed, so the cells of a state share the draws); the entry of
 sample k is the lessons earned by samples 1..k-1 of its replicate, appended as the code Apply with no budget writes them (one per line). Each sample
 records the entry it saw and the lesson it earned.
+With "explore" in the loop (mem-16: "etc", every legal move once in the first rounds of a replicate; "epsilon[e=0.3]", a uniformly drawn move with
+probability e) code plays the move in place of the actor, which is still asked: the sample keeps its move as "actor_action" with "forced": true, and
+the move played earns the lesson.
 
 A state {"prompt": {"outcomes": ["0", "1", ...]}, "levels": [...]} in place of a game is prompt-only (tac rand-7): each of its levels holds a "prompt"
 template, sent as it is with {u} filled in (no game, no player, no memory) to the config's "model" (plyllm, e.g. vllm:qwen-3.8-27b-fp8:max_tokens=4096)
@@ -212,9 +215,14 @@ async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press]
     output = await player(engine.game, observation, legal)
     record = StepData.from_output(output, **(output.data or {})).to_dict()
     action = output.action.to_llm().string if output.action is not None else None
+    # a loop that explores (mem-16): code's move is played in place of the actor's, which is kept; the loss, the history and the lesson follow the move played
+    forced = cell.loop.forced(draw, cell.state, [move.to_llm().string for move in legal]) if cell.loop is not None else None
+    explored = {"actor_action": action, "forced": True} if forced is not None else {}
+    if forced is not None:
+        action, record = forced, record | {"action": forced}
     played = play(cell, draw, [move.to_llm().string for move in legal], action)
     earned = cell.loop.earned(draw, cell.state, action) if cell.loop is not None and action is not None else None
-    return {
+    return explored | {
         "cell": cell.name,
         "sample": draw.sample,
         "replicate": draw.replicate,
