@@ -37,3 +37,33 @@ def test_show_prints_the_chains_and_the_chosen_presses(tmp_path: Path, monkeypat
         assert (tmp_path / "analysis/show.txt").read_text() == out
     finally:
         use_store(None)
+
+
+def test_show_prints_a_loop_sample_with_its_entry_verdict_lesson_and_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    # a loop sample (mem-14 to mem-18): the entry the actor read, the loss's verdict and the lesson earned, and the probe's move; a game cell shows none
+    monkeypatch.chdir(tmp_path)
+    use_store(FileStore())
+    try:
+        cell = "p0d2s13_loop0_rewrite+order_loss_XRE"
+        judged = {"grade": "good", "oracle_grade": "mistake", "history": "<C1R1> in 1 game (1 draw)", "reason": "a draw is solid", "lesson": "Keep playing <C1R1>."}
+        step = {"reasoning_trace": "the notes say C1R1", "full_output": "Action: <C1R1>", "prompt_message": "Results: <C1R1> — once\nNotes"}
+        record = {
+            "cell": cell,
+            "replicate": 0,
+            "game": 2,
+            "action": "<C1R1>",
+            "outcome": "drawn",
+            "info": None,
+            "step": step,
+            "notes": "1. <C1R1> held a draw.",
+            "loop": {"p": 0.0, "earned": judged["lesson"], "lie": False, "judged": judged},
+            "probe": {"action": "<C1R1>"},
+        }
+        records.put(Path("analysis/run"), record, cell, "replicate_0", "sample_1.json")
+        monkeypatch.setattr(sys, "argv", ["plyagents-testbed", "show", "--results", "analysis/run", "--cells", cell, "--replicates", "0"])
+        main()
+        out = capsys.readouterr().out
+        assert "[answer]\nAction: <C1R1>\n[entry read]\n1. <C1R1> held a draw.\n[loss] good (oracle mistake; history <C1R1> in 1 game (1 draw)): a draw is solid" in out
+        assert "[lesson earned]\nKeep playing <C1R1>.\n[probe] <C1R1>" in out
+    finally:
+        use_store(None)

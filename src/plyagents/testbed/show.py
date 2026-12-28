@@ -1,7 +1,8 @@
 """testbed show: the saved samples of some cells, read only (expl-5, reading the chains).
 
 One line per chain (replicate): the move of each press and its outcome (W won, D drawn, L lost, F failed) and the counts. For the replicates and games
-asked, also each press's information line (the results the actor saw), its reasoning and its answer. Also as a plyservice scripts job (--check --json).
+asked, also each press's information line (the results the actor saw), its reasoning and its answer; for a loop sample also the entry read, the loss's verdict,
+the lesson earned and the probe's move. Also as a plyservice scripts job (--check --json).
 
 Example:
     uv run python scripts/testbed.py show --results analysis/tac_actor_checks/explore_main_c4_gemini --cells W1D_p0_e20_g569_M0_S1 --replicates 0 3 --games 1-6
@@ -37,9 +38,18 @@ def press_text(record: dict[str, Any]) -> str:
     reasoning = step.get("reasoning_trace") or record.get("reasoning") or ""
     answer = step.get("full_output") or record.get("output") or ""
     results = "\n".join(line for line in str(step.get("prompt_message", "")).splitlines() if line.startswith("Results"))
+    # a loop sample (mem-14 to mem-18) also has the entry the actor read, the loss's verdict of the move and the lesson it earned, and the probe's move
+    judged = (record.get("loop") or {}).get("judged")
+    loop = (
+        f"\n[entry read]\n{record.get('notes') or '-'}\n[loss] {judged['grade']} (oracle {judged['oracle_grade']}; history {judged['history'] or '-'}): {judged['reason']}"
+        f"\n[lesson earned]\n{judged['lesson'] or '-'}"
+        if judged is not None
+        else ""
+    )
+    probe = f"\n[probe] {record['probe']['action']}" if record.get("probe") else ""
     return (
         f"\n--- {record['cell']} r{record.get('replicate', 0)} game {record['game']}: {record['action']} {record.get('outcome')}\n"
-        f"[information line]\n{record.get('info') or results or '-'}\n[reasoning]\n{reasoning or '-'}\n[answer]\n{answer or '-'}"
+        f"[information line]\n{record.get('info') or results or '-'}\n[reasoning]\n{reasoning or '-'}\n[answer]\n{answer or '-'}{loop}{probe}"
     )
 
 
