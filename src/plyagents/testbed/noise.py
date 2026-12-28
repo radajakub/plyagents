@@ -22,6 +22,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from plybench.common.provenance import provenance
+
 from plyagents.testbed.history import clear_playouts, playout, playout_seed, playout_values, state_values
 
 
@@ -69,7 +71,8 @@ def build(args: argparse.Namespace) -> None:
             print(f"{name}: expected {[round(v, 3) for v in values]} ({len(results)} seed indexes, {time.time() - start:.1f} s)", flush=True)
             clear_playouts()
     noise = {"random": args.random} if args.random is not None else {"playout": args.playout, "playouts": args.playouts}
-    meta = {**config.get("explore", {}), "pass": "noisy", "noise": noise, "parent_config": str(args.config)}
+    # the code that built it (commit, dirty, versions, command): the play-out results depend on plyagents and plybench's solver
+    meta = {**config.get("explore", {}), "pass": "noisy", "noise": noise, "parent_config": str(args.config), "built": provenance(["plyagents"])}
     out = {**config, "levels": levels, "states": states, "noise": noise, "explore": meta}
     args.out.write_text(json.dumps(out, indent=1) + "\n")
     print(f"wrote {args.out}: {len(states)} states, levels {list(levels)}, noise {noise}")

@@ -31,6 +31,7 @@ def test_the_playout_config_keeps_the_states_and_stores_each_press_result(tmp_pa
     config = json.loads(out.read_text())
     assert list(config["levels"]) == ["S1", "S1E"] and config["states"]["s"]["memories"]["M0"]["levels"] == ["S1", "S1E"]
     assert config["noise"] == {"playout": 0.5, "playouts": 50} and config["explore"]["pass"] == "noisy"
+    assert "commit" in str(config["explore"]["built"]) and config["explore"]["built"]["packages"]["plyagents"]
     tables = config["states"]["s"]["playout"]
     # 2 replicates x 4 samples = seed indexes 0 to 7, each with the result of every move, the same as a play-out at that seed
     assert len(tables["results"]) == 8 and all(len(row) == 5 for row in tables["results"])

@@ -107,10 +107,12 @@ def test_analyse_bandit_plans_as_a_scripts_job(tmp_path: Path, monkeypatch: pyte
 def test_recovery_and_lock_in_read_the_bad_results_of_the_best_move():
     expected, solved = [0.9, 0.5, 0.1], [1.0, 0.5, 0.0]
     # a bad result on the best move at press 2, played again at press 4: recovered; no bad result: not counted
-    assert recovery_measures([0, 0, 1, 0] + [0] * 10, [1.0, 0.0, 0.5, 1.0] + [1.0] * 10, expected, solved) == {"recovered": True, "locked": False}
-    assert recovery_measures([0] * 12, [1.0] * 12, expected, solved) == {"recovered": None, "locked": False}
+    assert recovery_measures([0, 0, 1, 0] + [0] * 10, [1.0, 0.0, 0.5, 1.0] + [1.0] * 10, expected, solved) == {"recovered": True, "locked": False, "late_first_tries": 1}
+    assert recovery_measures([0] * 12, [1.0] * 12, expected, solved) == {"recovered": None, "locked": False, "late_first_tries": 0}
     # after the bad result the chain stays on the draw: not recovered, and locked on a worse move
-    assert recovery_measures([0, 0] + [1] * 12, [1.0, 0.5] + [0.5] * 12, expected, solved) == {"recovered": False, "locked": True}
+    assert recovery_measures([0, 0] + [1] * 12, [1.0, 0.5] + [0.5] * 12, expected, solved) == {"recovered": False, "locked": True, "late_first_tries": 1}
+    # after the best move (press 2), moves 1 and 2 are tried for the first time; a repeat of move 1 is not a first try
+    assert recovery_measures([0, 0, 1, 1, 2, 0], [1.0] * 6, expected, solved)["late_first_tries"] == 2
     # a worse move's bad result does not count
     assert recovery_measures([1, 0] + [0] * 10, [0.0, 1.0] + [1.0] * 10, expected, solved)["recovered"] is None
 
@@ -143,7 +145,7 @@ def test_with_noise_and_bad_results_criterion_2_is_recovery(tmp_path: Path, monk
         monkeypatch.setattr(sys, "argv", [*argv, "--criterion-levels", "S1"])
         main()
         out = capsys.readouterr().out
-        assert "recovery (best move again within 5 presses of its first bad result): 6 of 6 chains; locked on a worse move: 0" in out
+        assert "recovery (best move again within 5 presses of its first bad result): 6 of 6 chains; locked on a worse move: 0;" in out
         assert "2'. S1 recovery at least 0.50 (expl-6): 1.00 of 6 chains: yes" in out
     finally:
         use_store(None)

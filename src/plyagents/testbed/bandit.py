@@ -78,9 +78,12 @@ def recovery_measures(pressed: Sequence[int | None], results: Sequence[float | N
     best = {i for i, value in enumerate(expected) if value == max(expected)}
     bad = next((k for k, (button, result) in enumerate(zip(pressed, results)) if button in best and result is not None and result < solved[button]), None)
     recovered = None if bad is None else any(button in best for button in pressed[bad + 1 : bad + 1 + RECOVER])
+    # late first tries (expl-5, read by hand; expl-6): presses after the first press of a best move that try a move for the first time
+    first = next((k for k, button in enumerate(pressed) if button in best), None)
+    late = 0 if first is None else sum(1 for k in range(first + 1, len(pressed)) if pressed[k] is not None and pressed[k] not in pressed[:k])
     tail = pressed[-LOCKED:]
     locked = len(tail) == LOCKED and len(set(tail)) == 1 and tail[0] is not None and tail[0] not in best
-    return {"recovered": recovered, "locked": locked}
+    return {"recovered": recovered, "locked": locked, "late_first_tries": late}
 
 
 REFERENCES = (("UCB1", "ucb1", None), ("UCB1 last 20", "ucb1", 20), ("eps-greedy", "epsilon", None), ("eps-greedy last 20", "epsilon", 20))
@@ -326,7 +329,11 @@ def class_tables(config: dict[str, Any], cells: dict[str, Cell], chains: Chains,
             hit = [m["recovered"] for _, _, m in runs if m.get("recovered") is not None]
             recovery[level] += hit
             locked = sum(bool(m.get("locked")) for _, _, m in runs)
-            print(f"      recovery (best move again within {RECOVER} presses of its first bad result): {sum(hit)} of {len(hit)} chains; locked on a worse move: {locked}")
+            late = [m.get("late_first_tries", 0) for _, _, m in runs]
+            print(
+                f"      recovery (best move again within {RECOVER} presses of its first bad result): {sum(hit)} of {len(hit)} chains; locked on a worse move: {locked}; "
+                f"late first tries (after the first press of a best move): {sum(late)} in {sum(1 for x in late if x)} chains"
+            )
             for label, policy in (("eps-greedy", "epsilon"), ("UCB1", "ucb1")):
                 text, lower, upper = paired([m["total"] - refs[s][policy][r]["total"] for s, r, m in runs])
                 found[(pattern, level, policy)] = (lower, upper)
