@@ -54,6 +54,12 @@ ESTIMAND_V = (
 # with `history`: how much the earlier games say, so a move never tried is not judged from the prior
 EVIDENCE = " The more earlier games a move has in a situation, the surer the comparison; a move not yet played there has no evidence either way."
 # prompt=unknown (mem-18, Jakub 2026-12-28): what the lessons should do about moves with unknown results, stated by the aim, not as a method (no count, no "try")
+# prompt=results (mem-19, Jakub 2026-12-28): what counts as evidence for the estimand: results only, not the loss's knowledge of the game, so with no
+# other move's results to compare the evidence favours no move (the zero gradient); a statement of what is estimated, not a method
+RESULTS_ONLY = (
+    " Only results are evidence: the outcomes of this game and of the earlier games shown. What is generally known about the game is not evidence of how"
+    " a move does for this agent here, so where no other move has results to compare with, the evidence favours no move."
+)
 UNKNOWN_MOVES = (
     " A good result does not make a move better than moves whose results are not yet known; the agent's aim needs its notes to leave it able to find a"
     " better move than the one it has played."
@@ -198,7 +204,7 @@ class LLMActorLoss(LLMLoss, ActorLoss):
         moves = "q" in self.inputs or (criticised and any(assessment.moves for assessment in assessments))
         judged = {
             "estimand": estimand(moves, criticised or "delta" in self.inputs),
-            "evidence": (EVIDENCE if "history" in self.inputs else "") + (UNKNOWN_MOVES if self.prompt is ActorLossPrompt.UNKNOWN else ""),
+            "evidence": (EVIDENCE if "history" in self.inputs else "") + {ActorLossPrompt.UNKNOWN: UNKNOWN_MOVES, ActorLossPrompt.RESULTS: RESULTS_ONLY}.get(self.prompt, ""),
         }
         return SYSTEM.format(**judged) if criticised else SYSTEM_ALONE.format(earlier=EARLIER if "history" in self.inputs else "", **judged)
 
@@ -295,5 +301,6 @@ class LLMActorLoss(LLMLoss, ActorLoss):
             ActorLossPrompt.DEFAULT: "",
             ActorLossPrompt.FACTUAL: "; factual move-and-outcome lessons",
             ActorLossPrompt.UNKNOWN: "; told a good result does not beat moves not yet known",
+            ActorLossPrompt.RESULTS: "; told only results are evidence",
         }[self.prompt]
         return f"{self.model.to_string()} grades every move by the critic's assessment, {calls}, also shown {shown}{limit}{style}"

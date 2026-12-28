@@ -681,12 +681,15 @@ def judged_lines(here: list[str], by_chain: dict[str, Any], best: dict[str, set[
     # strong), the oracle on three (good for a best move): an error is a best move graded mistake or dubious, or a non-best move graded good or strong;
     # neutral is no verdict either way (counted apart). Also: the judgements without a lesson; the lessons that name another move, and whether one of
     # the named is a best move; and the shared bias: the actor's prior move at a state (its most common first-round move, played with an empty entry)
-    # against the others
+    # against the others. mem-19: lessons without a comparison, the share of judgements with a lesson among those whose history (the chain's earlier
+    # moves, as the loss was shown them) holds no move other than the one judged
     def error(judged: dict[str, Any]) -> bool:
         praised, blamed = judged["grade"] in ("good", "strong"), judged["grade"] in ("mistake", "dubious")
         return blamed if judged["oracle_grade"] == "good" else praised
 
     errors, late, silent, neutral, named, prior_errors, other_errors, praised = [], [], [], [], [], [], [], []
+    uncompared: list[float] = []
+    uncompared_n = 0
     for name in here:
         chains = by_chain[name].values()
         rounds = [(k, chain[k]) for chain in chains for k in sorted(chain) if chain[k]["loop"].get("judged")]
@@ -698,6 +701,15 @@ def judged_lines(here: list[str], by_chain: dict[str, Any], best: dict[str, set[
         if later:
             late.append(sum(map(error, later)) / len(later))
         silent.append(sum(verdict["lesson"] is None for verdict in verdicts) / len(verdicts))
+        alone = [
+            record
+            for chain in chains
+            for k, record in chain.items()
+            if record["loop"].get("judged") and not {earlier["action"] for j, earlier in chain.items() if j < k and earlier["action"] is not None} - {record["action"]}
+        ]
+        if alone:
+            uncompared.append(sum(record["loop"]["judged"]["lesson"] is not None for record in alone) / len(alone))
+            uncompared_n += len(alone)
         neutral.append(sum(verdict["grade"] not in ("mistake", "dubious", "good", "strong") for verdict in verdicts) / len(verdicts))
         for _, record in rounds:
             lesson = record["loop"]["judged"]["lesson"]
@@ -723,6 +735,7 @@ def judged_lines(here: list[str], by_chain: dict[str, Any], best: dict[str, set[
         f"   {'':9} lessons naming another move: a best one {share(named)}; errors on the prior's move {share(prior_errors)}, on the others"
         f" {share(other_errors)}; a non-best prior move graded good or strong {share(praised)}"
     )
+    print(f"   {'':9} lessons without a comparison (no other move in the history) {interval(uncompared, rng) if uncompared else '-'} (n {uncompared_n})")
 
 
 def loops(names: list[str], records: dict[tuple[str, str], list[dict[str, Any]]], best: dict[str, set[str]], rng: np.random.Generator) -> None:

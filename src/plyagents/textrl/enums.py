@@ -127,10 +127,12 @@ class ActorLossType(ExtendedEnum):
 class ActorLossPrompt(ExtendedEnum):
     # how the LLM actor loss frames its lessons: default (judges moves against alternatives and writes actionable advice, or no lesson);
     # factual (records the move played and the outcome it led to in this game, without strategy advice or guessing prior game counts); unknown (as
-    # default, and that a good result does not make a move better than moves whose results are not known, mem-18)
+    # default, and that a good result does not make a move better than moves whose results are not known, mem-18); results (as default, and that only
+    # results are evidence, not what is known of the game, mem-19)
     DEFAULT = "default"
     FACTUAL = "factual"
     UNKNOWN = "unknown"
+    RESULTS = "results"
 
 
 class CriticLossType(ExtendedEnum):

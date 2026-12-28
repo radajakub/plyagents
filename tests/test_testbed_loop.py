@@ -174,3 +174,18 @@ def test_the_analysis_reads_the_probe_and_the_coverage(capsys: pytest.CaptureFix
     assert "probe (the entry alone) best per round 1: 0.00" in out and "2: 0.50" in out and "unlocked 1 of 1: s 0.50" in out
     # chain 0 played <b>, <a> (2 of 3), chain 1 <c> twice (1 of 3): 0.50
     assert "coverage (legal moves played by the last round) 0.50" in out
+
+
+def test_the_analysis_counts_the_lessons_written_without_a_comparison(capsys: pytest.CaptureFixture[str]) -> None:
+    # mem-19: chain 0 plays <b> (lesson), <b> (no lesson), then <a> with <b> in its history (compared); chain 1 plays <b> (no lesson), then <c> twice
+    # (compared): of the 3 judgements with no other move in the history, 1 has a lesson
+    def judged(replicate: int, sample: int, action: str, lesson: str | None) -> dict[str, Any]:
+        base = record(replicate, sample, action)
+        return base | {"loop": base["loop"] | {"judged": {"grade": "good", "oracle_grade": "good", "lesson": lesson}}}
+
+    records = {
+        ("s", "loop0"): [judged(0, 0, "<b>", "Play <b>."), judged(0, 1, "<b>", None), judged(0, 2, "<a>", "Play <a>."), judged(1, 0, "<b>", None)]
+        + [judged(1, 1, "<c>", "Play <c>."), judged(1, 2, "<c>", None)]
+    }
+    loops(["s"], records, {"s": {"<a>"}}, np.random.default_rng(0))
+    assert "lessons without a comparison (no other move in the history) 0.33 [0.33, 0.33] (n 3)" in capsys.readouterr().out

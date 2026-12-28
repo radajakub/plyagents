@@ -137,6 +137,7 @@ TEXTS: dict[str, str] = {
     "actor_loss/llm/track": "Asks each lesson to keep track of which moves were tried in the situation and how sure the lesson is.",
     "actor_loss/llm/prompt": "How the actor loss frames its lessons.",
     "actor_loss/llm/prompt=default": "Judges each move against its alternatives and writes actionable advice, or no lesson when evidence favours no move.",
+    "actor_loss/llm/prompt=results": "As default, and that only results are evidence, not what is generally known about the game; with no other move to compare, the evidence favours none.",
     "actor_loss/llm/prompt=unknown": "As default, and that a good result does not make a move better than moves whose results are not yet known; stated by the aim, no method.",
     "actor_loss/llm/prompt=factual": "Always writes a short factual lesson stating which move was played and what outcome it led to in this game, without strategy advice or guessing prior game counts.",
     # critic_loss
@@ -352,6 +353,7 @@ SENTENCES: dict[str, tuple[Sentence, ...]] = {
     "backward/llm": (Sentence("SYSTEM", llm_backward.SYSTEM), Sentence("PROMPT", llm_backward.PROMPT, "one call per step with feedback")),
     "feedback/llm": (Sentence("SYSTEM", joint_loss.SYSTEM), Sentence("PROMPT", joint_loss.PROMPT)),
     "actor_loss/llm/track": (Sentence("TRACK", actor_loss.TRACK, "in the lesson request"),),
+    "actor_loss/llm/prompt=results": (Sentence("RESULTS_ONLY", actor_loss.RESULTS_ONLY, "after the evidence sentence of SYSTEM / SYSTEM_ALONE"),),
     "actor_loss/llm/prompt=unknown": (Sentence("UNKNOWN_MOVES", actor_loss.UNKNOWN_MOVES, "after the evidence sentence of SYSTEM / SYSTEM_ALONE"),),
     "actor_loss/llm/prompt=factual": (
         Sentence("SYSTEM_FACTUAL", actor_loss.SYSTEM_FACTUAL, "the system message in place of SYSTEM / SYSTEM_ALONE"),

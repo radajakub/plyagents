@@ -359,3 +359,19 @@ def test_actor_loss_unknown_prompt_adds_one_sentence_after_the_evidence_and_keep
         if "history" in inputs:
             assert unknown.index(EVIDENCE) + len(EVIDENCE) == unknown.index(UNKNOWN_MOVES)
     assert not any(word in UNKNOWN_MOVES.lower() for word in ("count", "how many", "times", "try", "only"))
+
+
+def test_actor_loss_results_prompt_adds_one_sentence_after_the_evidence_and_keeps_the_rest():
+    # prompt=results (mem-19): the default system message and one sentence, only results are evidence, after the evidence sentence; the lesson request
+    # is the default's
+    from plyagents.textrl.losses.llm_actor import EVIDENCE, RESULTS_ONLY, UNKNOWN_MOVES
+
+    params = TextRLParams.from_string(f"actor=llm[model={M}],actor_loss=llm[model={M},inputs=outcome+history,prompt=results]")
+    assert isinstance(params.actor_loss.params, LLMActorLossParams) and params.actor_loss.params.prompt is ActorLossPrompt.RESULTS
+    assert TextRLParams.from_string(params.to_string()) == params
+    empty = [Assessment(None, "")]
+    default = LLMActorLoss(MODEL, None, {"outcome", "history"}).system_prompt(empty)
+    results = LLMActorLoss(MODEL, None, {"outcome", "history"}, prompt=ActorLossPrompt.RESULTS).system_prompt(empty)
+    assert RESULTS_ONLY not in default and UNKNOWN_MOVES not in results and results.replace(RESULTS_ONLY, "") == default
+    assert results.index(EVIDENCE) + len(EVIDENCE) == results.index(RESULTS_ONLY)
+    assert not any(word in RESULTS_ONLY.lower() for word in ("count", "how many", "times", "try", "explore"))
