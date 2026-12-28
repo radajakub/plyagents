@@ -6,12 +6,13 @@ From a state-bandit config (expl-5's main run) it writes a config with the same 
   Per state it computes and stores, under the state's "playout", the expected result of each move (--playouts play-outs) and the result of each move at each
   seed index the run uses (replicates x samples), so a run looks results up and solves nothing.
 --choose-eps E1 E2 ... prints, for each EPS, the expected values (--rule-playouts play-outs) and whether the best move by solved value is still the best, then the
-largest EPS that keeps it in at least --rule-min states (expl-6's rule), and writes nothing.
+largest EPS that keeps it in at least --rule-min states (expl-6's rule), and writes no config.
+As a plyservice scripts job: --out keeps the printed text, --config-out (under analysis/) the config, --check --json the plan.
 
 Example:
     uv run python scripts/testbed.py build noise --config experiments/actor_checks/explore_main_c4_gemini.json --choose-eps 0.05 0.1 0.2
     uv run python scripts/testbed.py build noise --config experiments/actor_checks/explore_main_c4_gemini.json --playout 0.1 --levels S1 S1E \\
-        --out experiments/actor_checks/explore_noisy_b_c4_gemini.json
+        --config-out experiments/actor_checks/explore_noisy_b_c4_gemini.json
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from typing import Any
 
 from plybench.common.provenance import provenance
 
+from plyagents.testbed import jobs
 from plyagents.testbed.history import clear_playouts, playout, playout_seed, playout_values, state_values
 
 
@@ -54,8 +56,8 @@ def build(args: argparse.Namespace) -> None:
     if args.choose_eps:
         choose_eps(config, args.choose_eps, args.rule_playouts, args.rule_min)
         return
-    if (args.random is None) == (args.playout is None) or args.out is None:
-        raise SystemExit("give one of --random and --playout, and --out")
+    if (args.random is None) == (args.playout is None) or args.config_out is None:
+        raise SystemExit("give one of --random and --playout, and --config-out")
     levels = {level: config["levels"][level] for level in args.levels}
     states: dict[str, Any] = {}
     seeds = range(int(config.get("first_seed", 0)), int(config.get("first_seed", 0)) + int(config.get("replicates", 1)) * int(config["samples"]))
@@ -74,13 +76,14 @@ def build(args: argparse.Namespace) -> None:
     # the code that built it (commit, dirty, versions, command): the play-out results depend on plyagents and plybench's solver
     meta = {**config.get("explore", {}), "pass": "noisy", "noise": noise, "parent_config": str(args.config), "built": provenance(["plyagents"])}
     out = {**config, "levels": levels, "states": states, "noise": noise, "explore": meta}
-    args.out.write_text(json.dumps(out, indent=1) + "\n")
-    print(f"wrote {args.out}: {len(states)} states, levels {list(levels)}, noise {noise}")
+    args.config_out.parent.mkdir(parents=True, exist_ok=True)
+    args.config_out.write_text(json.dumps(out, indent=1) + "\n")
+    print(f"wrote {args.config_out}: {len(states)} states, levels {list(levels)}, noise {noise}")
 
 
 def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", type=Path, required=True, help="the state-bandit config whose states, actor and seeds are kept (expl-5's main run)")
-    parser.add_argument("--out", type=Path, help="the config to write")
+    parser.add_argument("--config-out", type=Path, help="the config to write (under analysis/ for a plyservice job; copied to experiments/ by hand)")
     parser.add_argument("--levels", nargs="+", default=["S1", "S1E"], help="the levels kept")
     parser.add_argument("--random", type=float, help="(a): replace the solved result by a uniform one with this probability")
     parser.add_argument("--playout", type=float, help="(b): play the game out, both sides random with this probability")
@@ -88,4 +91,10 @@ def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--choose-eps", type=float, nargs="*", help="print expl-6's rule over these eps and write nothing")
     parser.add_argument("--rule-playouts", type=int, default=500, help="play-outs per move for the rule")
     parser.add_argument("--rule-min", type=int, default=10, help="the rule: the best move kept in at least this many states")
-    parser.set_defaults(run=build)
+    jobs.arguments(parser)
+    parser.set_defaults(run=run)
+
+
+def run(args: argparse.Namespace) -> None:
+    # testbed build noise, also as a plyservice scripts job (jobs.run_as_job): the printed values in --out, the config in --config-out
+    jobs.run_as_job(args, build, [args.config], [], [args.config_out] if args.config_out is not None and not args.choose_eps else [])

@@ -26,7 +26,7 @@ def parent(tmp_path: Path) -> Path:
 
 def test_the_playout_config_keeps_the_states_and_stores_each_press_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     out = tmp_path / "noisy.json"
-    monkeypatch.setattr(sys, "argv", ["plyagents-testbed", "build", "noise", "--config", str(parent(tmp_path)), "--playout", "0.5", "--playouts", "50", "--out", str(out)])
+    monkeypatch.setattr(sys, "argv", ["plyagents-testbed", "build", "noise", "--config", str(parent(tmp_path)), "--playout", "0.5", "--playouts", "50", "--config-out", str(out)])
     main()
     config = json.loads(out.read_text())
     assert list(config["levels"]) == ["S1", "S1E"] and config["states"]["s"]["memories"]["M0"]["levels"] == ["S1", "S1E"]
@@ -42,7 +42,7 @@ def test_the_playout_config_keeps_the_states_and_stores_each_press_result(tmp_pa
 
 def test_the_random_config_needs_no_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     out = tmp_path / "noisy.json"
-    monkeypatch.setattr(sys, "argv", ["plyagents-testbed", "build", "noise", "--config", str(parent(tmp_path)), "--random", "0.2", "--out", str(out)])
+    monkeypatch.setattr(sys, "argv", ["plyagents-testbed", "build", "noise", "--config", str(parent(tmp_path)), "--random", "0.2", "--config-out", str(out)])
     main()
     config = json.loads(out.read_text())
     assert config["noise"] == {"random": 0.2} and "playout" not in config["states"]["s"]
@@ -56,3 +56,18 @@ def test_the_eps_rule_picks_the_largest_eps_that_keeps_the_best_move(tmp_path: P
     )
     main()
     assert "chosen eps: 0.2" in capsys.readouterr().out
+
+
+def test_the_build_plans_as_a_scripts_job_with_the_config_as_an_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    out, text = tmp_path / "analysis" / "noisy.json", tmp_path / "analysis" / "noisy_build.txt"
+    argv = ["plyagents-testbed", "build", "noise", "--config", str(parent(tmp_path)), "--playout", "0.5", "--playouts", "20", "--config-out", str(out), "--out", str(text)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--check", "--json"])
+    with pytest.raises(SystemExit) as end:
+        main()
+    plan = json.loads(capsys.readouterr().out)
+    assert end.value.code == 0 and plan["models"] == [] and plan["outputs"] == [str(text), str(out)]
+    # the job itself: the config written, the printed values kept in --out and shown at once
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    shown = capsys.readouterr().out
+    assert json.loads(out.read_text())["noise"] == {"playout": 0.5, "playouts": 20} and "s: expected" in shown and text.read_text() == shown
