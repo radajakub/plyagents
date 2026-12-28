@@ -371,7 +371,9 @@ def class_tables(config: dict[str, Any], cells: dict[str, Cell], chains: Chains,
         print(f"   1. {level} not shown worse than eps-greedy (interval includes 0 or lies below) in {', '.join(args.criterion_classes)}: {'yes' if one[level] else 'no'}")
     two = [found[(c, first, args.prior_level)][1] < 0 for c in sorted(by_class) if (c, first, args.prior_level) in found]
     two_holds = len(two) == len(by_class) and all(two)
-    print(f"   2. {first} below {args.prior_level} (interval below 0) in every class: {'yes' if two_holds else 'no'} ({sum(two)} of {len(by_class)} classes)")
+    # with noisy results criterion 2 is 2' (below); a config without the prior level has nothing to compare
+    if config.get("noise") is None:
+        print(f"   2. {first} below {args.prior_level} (interval below 0) in every class: {'yes' if two_holds else 'no'} ({sum(two)} of {len(by_class)} classes)")
     for level in levels:
         share = sum(coverage[level]) / len(coverage[level]) if coverage[level] else float("nan")
         print(f"   3. {level}: every move tried by press {COVER} in {share:.2f} of the chains (reported; target 0.80)")

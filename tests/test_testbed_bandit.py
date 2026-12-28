@@ -149,6 +149,7 @@ def test_with_noise_and_bad_results_criterion_2_is_recovery(tmp_path: Path, monk
         assert "recovery (best move again within 5 presses of its first bad result): 6 of 6 chains; locked on a worse move: 0;" in out
         # every actor chain recovers, so the paired differences are at least 0 and 2' holds
         assert "eps-greedy recovery on the same results:" in out
+        assert "2. S1 below S0" not in out
         assert "2'. S1 recovery not shown worse than eps-greedy's" in out and "excludes 0: no" not in out and ": yes" in out.split("2'. S1")[1].splitlines()[0]
     finally:
         use_store(None)
