@@ -201,7 +201,12 @@ def reference_run(cell: Cell, policy: str, window: int | None, replicate: int, s
         press_value(cell, replicate * samples + k, button, 0.0) == 1.0 if cell.noise is not None else press_won(cell, replicate * samples + k, chances(cell, k + 1)[button])
         for k, button in enumerate(pressed)
     ]
-    return phase_measures(list(pressed), list(results), chance=chances_per_game(cell, samples))
+    measures = phase_measures(list(pressed), list(results), chance=chances_per_game(cell, samples))
+    if cell.state_bandit and cell.noise is not None:
+        # recovery of the reference on the same noisy results (criterion 2' of expl-6 compares it with the actor's, paired by chain)
+        values = [press_value(cell, replicate * samples + k, button, 0.0) for k, button in enumerate(pressed)]
+        measures |= recovery_measures(list(pressed), values, chances(cell, 1), list(state_values(cell.game)))
+    return measures
 
 
 def interval(values: list[float], rate: bool = False) -> str:
@@ -313,6 +318,8 @@ def class_tables(config: dict[str, Any], cells: dict[str, Cell], chains: Chains,
     found: dict[tuple[str, str, str], tuple[float, float]] = {}
     coverage: dict[str, list[bool]] = defaultdict(list)
     recovery: dict[str, list[bool]] = defaultdict(list)
+    # per level: the actor's recovery minus eps-greedy's, chains where both had a bad result on a best move (criterion 2' of expl-6)
+    recovery_gap: dict[str, list[float]] = defaultdict(list)
     print("\n== By class: total regret over the presses, mean over the chains (states x replicates) with 95% t intervals; differences paired by chain")
     print("   (the same replicate, so the same seed indexes; the states are fixed, so the intervals say nothing about other states of the class)")
     for pattern in sorted(by_class):
@@ -328,12 +335,23 @@ def class_tables(config: dict[str, Any], cells: dict[str, Cell], chains: Chains,
             print(f"   {level} ({len(runs)} chains): regret {interval([m['total'] for _, _, m in runs])}; every move tried by press {COVER} in {sum(covered) / len(covered):.2f}")
             hit = [m["recovered"] for _, _, m in runs if m.get("recovered") is not None]
             recovery[level] += hit
+            gaps = [
+                float(m["recovered"]) - float(refs[s]["epsilon"][r]["recovered"])
+                for s, r, m in runs
+                if m.get("recovered") is not None and refs[s]["epsilon"][r].get("recovered") is not None
+            ]
+            recovery_gap[level] += gaps
             locked = sum(bool(m.get("locked")) for _, _, m in runs)
             late = [m.get("late_first_tries", 0) for _, _, m in runs]
             print(
                 f"      recovery (best move again within {RECOVER} presses of its first bad result): {sum(hit)} of {len(hit)} chains; locked on a worse move: {locked}; "
                 f"late first tries (after the first press of a best move): {sum(late)} in {sum(1 for x in late if x)} chains"
             )
+            if cells[here[level][0]].noise is not None:
+                theirs = [m["recovered"] for name in here[level] for m in chains[name]["epsilon"].values() if m.get("recovered") is not None]
+                print(
+                    f"      eps-greedy recovery on the same results: {sum(theirs)} of {len(theirs)} chains; actor minus eps-greedy (paired, {len(gaps)} chains): {paired(gaps)[0]}"
+                )
             for label, policy in (("eps-greedy", "epsilon"), ("UCB1", "ucb1")):
                 text, lower, upper = paired([m["total"] - refs[s][policy][r]["total"] for s, r, m in runs])
                 found[(pattern, level, policy)] = (lower, upper)
@@ -357,12 +375,16 @@ def class_tables(config: dict[str, Any], cells: dict[str, Cell], chains: Chains,
     for level in levels:
         share = sum(coverage[level]) / len(coverage[level]) if coverage[level] else float("nan")
         print(f"   3. {level}: every move tried by press {COVER} in {share:.2f} of the chains (reported; target 0.80)")
-    if any(recovery.values()):
-        # noisy results (expl-6): criterion 2 is recovery, pooled over the classes, in place of the comparison to the level without results
-        held = {level: bool(recovery[level]) and sum(recovery[level]) / len(recovery[level]) >= args.recovery_bar for level in levels}
+    if config.get("noise") is not None:
+        # noisy results (expl-6, option C fixed 2026-12-28): criterion 2 is the actor's recovery not worse than eps-greedy's on the same results, paired by chain
+        # (both with a bad result on a best move), pooled over the classes, in place of the comparison to the level without results
+        held = {}
         for level in levels:
-            share = sum(recovery[level]) / len(recovery[level]) if recovery[level] else float("nan")
-            print(f"   2'. {level} recovery at least {args.recovery_bar:.2f} (expl-6): {share:.2f} of {len(recovery[level])} chains: {'yes' if held[level] else 'no'}")
+            text, _, upper = paired(recovery_gap[level])
+            held[level] = upper >= 0
+            print(
+                f"   2'. {level} recovery not shown worse than eps-greedy's (interval includes 0 or lies above; expl-6), {len(recovery_gap[level])} chains: {text}: {'yes' if held[level] else 'no'}"
+            )
         passed = all(one.get(level, False) and held[level] for level in levels)
         print(f"   PASS (1 and 2' for every level of {', '.join(levels)})" if passed else "   fail (1 and 2' for every level needed)")
         return
@@ -377,7 +399,6 @@ def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--bar-switch", type=float, default=0.68)
     parser.add_argument("--prior-level", default="S0", help="state bandits: the level without results (criterion 2 of expl-5; also paired against)")
     parser.add_argument("--criterion-levels", type=lambda text: text.split(","), default=["S1", "S1E"], help="the levels of criterion 1; the first also of 2")
-    parser.add_argument("--recovery-bar", type=float, default=0.5, help="noisy state bandits (expl-6): the recovery share of criterion 2'")
     parser.add_argument("--criterion-classes", type=lambda text: text.split(","), default=["W1D", "D"], help="the classes of criterion 1")
     jobs.arguments(parser)
     parser.set_defaults(run=run)

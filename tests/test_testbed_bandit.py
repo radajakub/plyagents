@@ -117,7 +117,7 @@ def test_recovery_and_lock_in_read_the_bad_results_of_the_best_move():
     assert recovery_measures([1, 0] + [0] * 10, [0.0, 1.0] + [1.0] * 10, expected, solved)["recovered"] is None
 
 
-def test_with_noise_the_verdict_reads_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+def test_with_noise_and_no_bad_result_criterion_2_cannot_hold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     monkeypatch.chdir(tmp_path)
     use_store(FileStore())
     try:
@@ -129,7 +129,8 @@ def test_with_noise_the_verdict_reads_recovery(tmp_path: Path, monkeypatch: pyte
         main()
         out = capsys.readouterr().out
         assert "recovery (best move again within 5 presses of its first bad result): 0 of 0 chains" in out
-        assert "2'. S1 recovery" not in out and "2. S1 below S0" in out
+        # no actor chain had a bad result, so no chain is paired and 2' cannot hold
+        assert "2'. S1 recovery not shown worse than eps-greedy's (interval includes 0 or lies above; expl-6), 0 chains: -: no" in out and "fail" in out
     finally:
         use_store(None)
 
@@ -146,6 +147,8 @@ def test_with_noise_and_bad_results_criterion_2_is_recovery(tmp_path: Path, monk
         main()
         out = capsys.readouterr().out
         assert "recovery (best move again within 5 presses of its first bad result): 6 of 6 chains; locked on a worse move: 0;" in out
-        assert "2'. S1 recovery at least 0.50 (expl-6): 1.00 of 6 chains: yes" in out
+        # every actor chain recovers, so the paired differences are at least 0 and 2' holds
+        assert "eps-greedy recovery on the same results:" in out
+        assert "2'. S1 recovery not shown worse than eps-greedy's" in out and "excludes 0: no" not in out and ": yes" in out.split("2'. S1")[1].splitlines()[0]
     finally:
         use_store(None)
