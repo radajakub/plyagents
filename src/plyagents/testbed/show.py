@@ -1,0 +1,65 @@
+"""testbed show: the saved samples of some cells, read only (expl-5, reading the chains).
+
+One line per chain (replicate): the move of each press and its outcome (W won, D drawn, L lost, F failed) and the counts. For the replicates and games
+asked, also each press's information line (the results the actor saw), its reasoning and its answer. Also as a plyservice scripts job (--check --json).
+
+Example:
+    uv run python scripts/testbed.py show --results analysis/tac_actor_checks/explore_main_c4_gemini --cells W1D_p0_e20_g569_M0_S1 --replicates 0 3 --games 1-6
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+from plyagents.testbed import jobs, records
+
+LETTER = {"won": "W", "drawn": "D", "lost": "L"}
+
+
+def games(text: str) -> range:
+    # "5" or "3-8", both ends included
+    first, _, last = text.partition("-")
+    return range(int(first), int(last or first) + 1)
+
+
+def chain_line(replicate: int, samples: list[dict[str, Any]]) -> str:
+    marks = [f"{str(record['action']).strip('<>') if record['action'] is not None else '-'}:{LETTER.get(str(record.get('outcome')), 'F')}" for record in samples]
+    counts = Counter(mark.rsplit(":", 1)[1] for mark in marks)
+    return f"   r{replicate} (W {counts['W']}, D {counts['D']}, L {counts['L']}, F {counts['F']}): {' '.join(marks)}"
+
+
+def press_text(record: dict[str, Any]) -> str:
+    reasoning = record.get("reasoning_trace") or record.get("reasoning") or ""
+    answer = record.get("full_output") or record.get("output") or ""
+    return (
+        f"\n--- {record['cell']} r{record.get('replicate', 0)} game {record['game']}: {record['action']} {record.get('outcome')}\n"
+        f"[information line]\n{record.get('info') or '-'}\n[reasoning]\n{reasoning or '-'}\n[answer]\n{answer or '-'}"
+    )
+
+
+def printed(args: argparse.Namespace) -> None:
+    for cell in args.cells:
+        chains: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for record in records.samples(args.results, cell):
+            chains[int(record.get("replicate", 0))].append(record)
+        print(f"== {cell}: {len(chains)} chains")
+        for replicate in sorted(chains):
+            chains[replicate].sort(key=lambda record: record["game"])
+            print(chain_line(replicate, chains[replicate]))
+        for replicate in args.replicates:
+            for record in chains.get(replicate, []):
+                if args.games is None or record["game"] in args.games:
+                    print(press_text(record))
+
+
+def arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--results", type=Path, required=True, help="the --out folder of testbed sample")
+    parser.add_argument("--cells", nargs="+", required=True, help="the cells to show (state_memory_level)")
+    parser.add_argument("--replicates", type=int, nargs="*", default=[], help="the replicates whose presses are printed in full")
+    parser.add_argument("--games", type=games, help="only these games of them, e.g. 3-8 (default: all)")
+    parser.add_argument("--config", type=Path, help="the run's config (only checked by --check)")
+    jobs.arguments(parser)
+    parser.set_defaults(run=lambda args: jobs.run_as_job(args, printed, [args.config] if args.config is not None else [], [args.results]))
