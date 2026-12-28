@@ -35,6 +35,13 @@ def floor_regret(values: list[float]) -> float:
     return sum(best - value for value in values if value < best) / (best_count + 1)
 
 
+def pattern_floor(values: list[float]) -> float:
+    # the floor of expl-5 by pattern (2026-12-27): where a win exists, stop at the first win (floor_regret); with no win, every move must be tried to know
+    # that none wins, so the floor is the sum of the gaps
+    best = max(values)
+    return floor_regret(values) if best == 1.0 else sum(best - value for value in values)
+
+
 def chances(cell: Cell, game: int) -> list[float]:
     # the win probability of each button (listed order) in a game: the schedule's from that game on, or the game's in the epoch of the game; of a state
     # bandit the value of each move, fixed

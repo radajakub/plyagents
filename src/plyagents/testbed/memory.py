@@ -69,11 +69,8 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import contextlib
-import io
 import json
 import re
-import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -82,9 +79,9 @@ import numpy as np
 from plybench.analysis.positions import best_moves, decision_states, engine_at, loses_at_once
 from plybench.app import PlyBench
 from plybench.core.minimax import AVQCache, load_or_solve
-from plybench.report import Item, Report
 from plyllm import LLMConfig
 
+from plyagents.testbed import jobs
 from plyagents.testbed import records as stored
 from plyagents.testbed.cells import Loop
 from plyagents.testbed.states import lessons, without_answer
@@ -465,29 +462,10 @@ def tally_pass(args: argparse.Namespace) -> None:
 
 
 def analyse(args: argparse.Namespace) -> None:
-    # testbed analyse memory, also as a plyservice scripts job: --check --json gives the plan (no models; the output is the --out text file), and the
-    # printed analysis is also written to --out; --job-report gets a report of one item, the analysis, done when it ends
+    # testbed analyse memory, also as a plyservice scripts job (jobs.run_as_job)
     if len(args.config) != len(args.results):
         raise SystemExit("give one --results folder per --config")
-    if args.check:
-        problems = [f"no config {path}" for path in args.config if not path.is_file()]
-        problems += [f"no samples in {results}" for results in args.results if not stored.keys(results)]
-        outputs = [str(args.out)] if args.out is not None else []
-        plan = {"planned": 1, "remaining": 1, "unit": "analyses", "models": [], "outputs": outputs, "problems": problems}
-        print(json.dumps(plan) if args.json else f"1 analysis of {len(args.config)} configs into {args.out or 'stdout'}; problems: {problems or 'none'}")
-        raise SystemExit(1 if problems else 0)
-    key = args.out.name if args.out is not None else "analysis"
-    if args.job_report is not None:
-        Report(unit="analyses", items=[Item(key, {"analysis": key}, 1, 0)]).save(args.job_report)
-    printed = io.StringIO()
-    with contextlib.redirect_stdout(printed):
-        analyse_printed(args)
-    sys.stdout.write(printed.getvalue())
-    if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(printed.getvalue())
-    if args.job_report is not None:
-        Report(unit="analyses", items=[Item(key, {"analysis": key}, 1, 1)], finished=True).save(args.job_report)
+    jobs.run_as_job(args, analyse_printed, args.config, args.results)
 
 
 def analyse_printed(args: argparse.Namespace) -> None:
@@ -861,8 +839,5 @@ def analyse_arguments(parser: argparse.ArgumentParser) -> None:
     # testbed analyse memory
     parser.add_argument("--config", type=Path, nargs="+", required=True, help="memory pass configs on the same states (mem-1 and mem-1b)")
     parser.add_argument("--results", type=Path, nargs="+", required=True, help="their --out folders, in the same order")
-    parser.add_argument("--out", type=Path, help="also write the printed analysis to this text file (under analysis/ for a plyservice job)")
-    parser.add_argument("--check", action="store_true", help="print the plan (configs and samples there, the output) and its problems, then exit")
-    parser.add_argument("--json", action="store_true", help="with --check: print the plan as JSON")
-    parser.add_argument("--job-report", type=Path, help="keep a report (plybench.report) of the analysis in this JSON file")
+    jobs.arguments(parser)
     parser.set_defaults(run=analyse)

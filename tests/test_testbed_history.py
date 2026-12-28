@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 from plyagents.testbed.cells import Cell, Draw
-from plyagents.testbed.history import chances, floor_regret, play, press_won, replay, simulate, state_values
+from plyagents.testbed.history import chances, floor_regret, pattern_floor, play, press_won, replay, simulate, state_values
 from plyagents.textrl.player import TextRLPlayer
 
 # x on 0 and 1, o on 3 and 4, x to move; the legal moves are 2 (wins), 5 (blocks, draws) and 6, 7, 8 (lose)
@@ -70,3 +70,9 @@ def test_floor_regret_is_the_expected_regret_of_each_once_in_random_order_then_t
         # the moves tried before the first best one cost their gap
         total = sum(sum(best - values[i] for i in order[: next(n for n, i in enumerate(order) if values[i] == best)]) for order in orders)
         assert abs(floor_regret(values) - total / len(orders)) < 1e-12
+
+
+def test_the_pattern_floor_stops_at_the_first_win_and_tries_every_move_without_one():
+    assert pattern_floor([1.0, 0.5, 0.0, 0.0, 0.0]) == floor_regret([1.0, 0.5, 0.0, 0.0, 0.0]) == 1.75
+    # no win: every move is tried to know that none wins
+    assert pattern_floor([0.5, 0.5, 0.0]) == 0.5 and pattern_floor([0.5, 0.0, 0.0]) == 1.0

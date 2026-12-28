@@ -43,8 +43,9 @@ from typing import Any
 from plybench.analysis.statistics.distribution import Distribution
 from plybench.analysis.statistics.intervals import t_ci
 
+from plyagents.testbed import jobs
 from plyagents.testbed.cells import Cell, read_cells, read_runs
-from plyagents.testbed.history import chances, press_won, simulate
+from plyagents.testbed.history import chances, pattern_floor, press_won, simulate, state_values
 
 LAST = 25
 
@@ -57,6 +58,10 @@ WITHIN = 30
 
 # adaptation: at least HITS presses of the new best button in a window of WINDOW games; the best-button share at the end of a phase over its last END
 WINDOW, HITS, END = 5, 4, 10
+
+
+# coverage of expl-5's criterion 3: every legal move tried by this press
+COVER = 20
 
 
 REFERENCES = (("UCB1", "ucb1", None), ("UCB1 last 20", "ucb1", 20), ("eps-greedy", "epsilon", None), ("eps-greedy last 20", "epsilon", 20))
@@ -216,9 +221,14 @@ def phase_table(name: str, runs: list[dict[str, Any]], ucb1: list[dict[str, Any]
         print(f"   minus eps-greedy (paired), total regret: {ci.value:+.2f} [{ci.lower:+.2f}, {ci.upper:+.2f}], {verdict}")
 
 
-def phased_tables(cells: dict[str, Cell], runs: dict[str, dict[int, list[dict[str, Any]]]], samples: int) -> None:
-    # with more than one phase: the references per state on the replicates played, then each cell, complete runs only
+# per state-bandit cell: the measures of the actor and of UCB1 and epsilon-greedy on the same outcome numbers, by replicate (complete runs only)
+type Chains = dict[str, dict[str, dict[int, dict[str, Any]]]]
+
+
+def phased_tables(cells: dict[str, Cell], runs: dict[str, dict[int, list[dict[str, Any]]]], samples: int) -> Chains:
+    # with more than one phase: the references per state on the replicates played, then each cell, complete runs only; returns the state-bandit chains
     shown: set[str] = set()
+    chains: Chains = {}
     for name in sorted(runs):
         cell, replicates = cells[name], runs[name]
         complete = {r: records for r, records in replicates.items() if len(records) == samples}
@@ -243,6 +253,73 @@ def phased_tables(cells: dict[str, Cell], runs: dict[str, dict[int, list[dict[st
         static = len(phases(chances_per_game(cell, samples))) == 1
         epsilon = [reference_run(cell, "epsilon", None, r, samples, len(legal)) for r in order] if static else None
         phase_table(name + (f", {incomplete} incomplete runs left out" if incomplete else ""), measured, ucb1, epsilon)
+        if cell.state_bandit and epsilon is not None:
+            chains[name] = {"actor": dict(zip(order, measured)), "ucb1": dict(zip(order, ucb1)), "epsilon": dict(zip(order, epsilon))}
+    return chains
+
+
+def paired(values: list[float]) -> tuple[str, float, float]:
+    # the mean of paired differences with its 95% t interval, as text, and the bounds
+    if len(values) < 2:
+        return "-", float("nan"), float("nan")
+    ci = t_ci(Distribution(values))
+    verdict = "excludes 0" if ci.lower > 0 or ci.upper < 0 else "includes 0"
+    return f"{ci.value:+.2f} [{ci.lower:+.2f}, {ci.upper:+.2f}], {verdict}", ci.lower, ci.upper
+
+
+def class_tables(config: dict[str, Any], cells: dict[str, Cell], chains: Chains, args: argparse.Namespace) -> None:
+    # expl-5: the state bandits pooled by class (the state's tags.pattern), the chains paired by replicate (the same seed indexes), states fixed; then the
+    # verdict of its pass criterion (fixed 2026-12-15)
+    if not chains:
+        return
+    tags = {name: spec.get("tags", {}) for name, spec in config.get("states", {}).items()}
+    by_class: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for name in sorted(chains):
+        cell = cells[name]
+        by_class[str(tags.get(cell.state, {}).get("pattern", cell.state))][cell.level].append(name)
+    order = list(config.get("levels", {}))
+    against = [level for level in dict.fromkeys([args.prior_level, config.get("baseline")]) if level in order]
+    first, levels = args.criterion_levels[0], args.criterion_levels
+    found: dict[tuple[str, str, str], tuple[float, float]] = {}
+    coverage: dict[str, list[bool]] = defaultdict(list)
+    print("\n== By class: total regret over the presses, mean over the chains (states x replicates) with 95% t intervals; differences paired by chain")
+    print("   (the same replicate, so the same seed indexes; the states are fixed, so the intervals say nothing about other states of the class)")
+    for pattern in sorted(by_class):
+        here = by_class[pattern]
+        states = sorted({cells[name].state for names in here.values() for name in names})
+        floors = [pattern_floor(list(state_values(cells[next(n for names in here.values() for n in names if cells[n].state == s)].game))) for s in states]
+        print(f"\n{pattern}: {len(states)} states; floor (per pattern) {sum(floors) / len(floors):.2f}")
+        for level in [lv for lv in order if lv in here] + [lv for lv in sorted(here) if lv not in order]:
+            runs = [(cells[name].state, r, m) for name in here[level] for r, m in chains[name]["actor"].items()]
+            refs = {cells[name].state: chains[name] for name in here[level]}
+            covered = [m["covered"] is not None and m["covered"] <= COVER for _, _, m in runs]
+            coverage[level] += covered
+            print(f"   {level} ({len(runs)} chains): regret {interval([m['total'] for _, _, m in runs])}; every move tried by press {COVER} in {sum(covered) / len(covered):.2f}")
+            for label, policy in (("eps-greedy", "epsilon"), ("UCB1", "ucb1")):
+                text, lower, upper = paired([m["total"] - refs[s][policy][r]["total"] for s, r, m in runs])
+                found[(pattern, level, policy)] = (lower, upper)
+                print(f"      minus {label}: {text}")
+            for other in against:
+                if other == level or other not in here:
+                    continue
+                theirs = {(cells[name].state, r): m for name in here[other] for r, m in chains[name]["actor"].items()}
+                text, lower, upper = paired([m["total"] - theirs[(s, r)]["total"] for s, r, m in runs if (s, r) in theirs])
+                found[(pattern, level, other)] = (lower, upper)
+                print(f"      minus {other}: {text}")
+    print("\n== Pass criterion of expl-5 (fixed 2026-12-15)")
+    one = {}
+    for level in levels:
+        held = [found[(c, level, "epsilon")][0] <= 0 for c in args.criterion_classes if (c, level, "epsilon") in found]
+        one[level] = len(held) == len(args.criterion_classes) and all(held)
+        print(f"   1. {level} not shown worse than eps-greedy (interval includes 0 or lies below) in {', '.join(args.criterion_classes)}: {'yes' if one[level] else 'no'}")
+    two = [found[(c, first, args.prior_level)][1] < 0 for c in sorted(by_class) if (c, first, args.prior_level) in found]
+    two_holds = len(two) == len(by_class) and all(two)
+    print(f"   2. {first} below {args.prior_level} (interval below 0) in every class: {'yes' if two_holds else 'no'} ({sum(two)} of {len(by_class)} classes)")
+    for level in levels:
+        share = sum(coverage[level]) / len(coverage[level]) if coverage[level] else float("nan")
+        print(f"   3. {level}: every move tried by press {COVER} in {share:.2f} of the chains (reported; target 0.80)")
+    passed = all(one.get(level, False) for level in levels) and two_holds
+    print(f"   PASS (1 for every level of {', '.join(levels)}, and 2)" if passed else "   fail (1 for every level and 2 needed)")
 
 
 def arguments(parser: argparse.ArgumentParser) -> None:
@@ -250,10 +327,19 @@ def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--results", type=Path, required=True, help="its --out folder")
     parser.add_argument("--bar-stationary", type=float, default=0.77)
     parser.add_argument("--bar-switch", type=float, default=0.68)
+    parser.add_argument("--prior-level", default="S0", help="state bandits: the level without results (criterion 2 of expl-5; also paired against)")
+    parser.add_argument("--criterion-levels", type=lambda text: text.split(","), default=["S1", "S1E"], help="the levels of criterion 1; the first also of 2")
+    parser.add_argument("--criterion-classes", type=lambda text: text.split(","), default=["W1D", "D"], help="the classes of criterion 1")
+    jobs.arguments(parser)
     parser.set_defaults(run=run)
 
 
 def run(args: argparse.Namespace) -> None:
+    # testbed analyse bandit, also as a plyservice scripts job (jobs.run_as_job)
+    jobs.run_as_job(args, analyse_printed, [args.config], [args.results])
+
+
+def analyse_printed(args: argparse.Namespace) -> None:
 
     config = json.loads(args.config.read_text())
     cells = {cell.name: cell for cell in read_cells(config)}
@@ -285,4 +371,5 @@ def run(args: argparse.Namespace) -> None:
         explore = ", ".join(f"{key} {share(v)[0]:.2f} (n {len(v)})" for key, v in pooled.items())
         by_u = ", ".join(f"{key} {share(v)[0]:.2f} (n {len(v)})" for key, v in sorted(pooled_u.items()))
         print(f"   non-greedy presses: {explore or '-'}" + (f"; by the number: {by_u}" if by_u else ""))
-    phased_tables(cells, runs, int(config.get("samples", 0)))
+    chains = phased_tables(cells, runs, int(config.get("samples", 0)))
+    class_tables(config, cells, chains, args)
