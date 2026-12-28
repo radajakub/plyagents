@@ -341,3 +341,21 @@ def test_actor_loss_factual_prompt_round_trips_and_requests_move_and_outcome_wit
     assert "without giving strategy advice" in sys_msg and "guessing how many games" in sys_msg
     assert "Always write a short factual lesson" in usr_msg and "give no lesson" not in usr_msg
     assert "at most 150 characters" in usr_msg and "Outcome for the agent: +1" in usr_msg
+
+
+def test_actor_loss_unknown_prompt_adds_one_sentence_after_the_evidence_and_keeps_the_rest():
+    # prompt=unknown (mem-18): the default system message and one sentence on moves whose results are not known, after the evidence sentence, with
+    # and without history; the lesson request is the default's; the default's system message is unchanged
+    from plyagents.textrl.losses.llm_actor import EVIDENCE, UNKNOWN_MOVES
+
+    params = TextRLParams.from_string(f"actor=llm[model={M}],actor_loss=llm[model={M},inputs=outcome+history,prompt=unknown]")
+    assert isinstance(params.actor_loss.params, LLMActorLossParams) and params.actor_loss.params.prompt is ActorLossPrompt.UNKNOWN
+    assert TextRLParams.from_string(params.to_string()) == params
+    empty = [Assessment(None, "")]
+    for inputs in ({"outcome", "history"}, {"outcome"}):
+        default = LLMActorLoss(MODEL, None, inputs).system_prompt(empty)
+        unknown = LLMActorLoss(MODEL, None, inputs, prompt=ActorLossPrompt.UNKNOWN).system_prompt(empty)
+        assert UNKNOWN_MOVES not in default and unknown.replace(UNKNOWN_MOVES, "") == default
+        if "history" in inputs:
+            assert unknown.index(EVIDENCE) + len(EVIDENCE) == unknown.index(UNKNOWN_MOVES)
+    assert not any(word in UNKNOWN_MOVES.lower() for word in ("count", "how many", "times", "try", "only"))

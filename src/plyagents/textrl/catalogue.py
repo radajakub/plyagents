@@ -137,6 +137,7 @@ TEXTS: dict[str, str] = {
     "actor_loss/llm/track": "Asks each lesson to keep track of which moves were tried in the situation and how sure the lesson is.",
     "actor_loss/llm/prompt": "How the actor loss frames its lessons.",
     "actor_loss/llm/prompt=default": "Judges each move against its alternatives and writes actionable advice, or no lesson when evidence favours no move.",
+    "actor_loss/llm/prompt=unknown": "As default, and that a good result does not make a move better than moves whose results are not yet known; stated by the aim, no method.",
     "actor_loss/llm/prompt=factual": "Always writes a short factual lesson stating which move was played and what outcome it led to in this game, without strategy advice or guessing prior game counts.",
     # critic_loss
     "critic_loss": "F_Q (or F_V), the critic's own loss: checks the critic's assessment against a target and writes a note for the critic's memory.",
@@ -215,6 +216,7 @@ TEXTS: dict[str, str] = {
     "apply/compress/prompt=purpose": "What the notes are (one lesson per game) and what they are for, and to keep what helps; no rule on how to shorten.",
     "apply/compress/prompt=counts": "As purpose, and an explicit method: keep per move how many lessons recommended it and how many warned against it.",
     "apply/compress/prompt=strength": "As purpose, and what an update means: an agreeing lesson strengthens the advice, a contradicting one weakens it; no method or form.",
+    "apply/compress/prompt=support": "As order, and that results with one move say nothing of the moves not yet played, so no move is presented as best before the others are known.",
     "apply/compress/prompt=order": "As strength, and that the order of the games does not matter: a recent lesson is no stronger evidence than an earlier one.",
     "apply/rewrite": (
         "An LLM rewrites the whole entry with the gradients, told to change about alpha of it, within B. Nothing enforces the step; every write records the realised change."
@@ -227,6 +229,7 @@ TEXTS: dict[str, str] = {
     ),
     "apply/rewrite/prompt=counts": "As purpose, and an explicit method: keep per move how many lessons recommended it and how many warned against it.",
     "apply/rewrite/prompt=strength": "As purpose, and what an update means: an agreeing lesson strengthens the advice, a contradicting one weakens it; no method or form.",
+    "apply/rewrite/prompt=support": "As order, and that results with one move say nothing of the moves not yet played, so no move is presented as best before the others are known.",
     "apply/rewrite/prompt=order": "As strength, and that the order of the games does not matter: a recent lesson is no stronger evidence than an earlier one.",
     # scheduler
     "scheduler": "The step size from the number of updates so far: alpha of a memory write, beta of a table update.",
@@ -324,6 +327,7 @@ SENTENCES: dict[str, tuple[Sentence, ...]] = {
     "apply/compress/prompt=counts": (Sentence("SYSTEMS[counts]", compress.SYSTEMS[ApplyPrompt.COUNTS], "the system message in place of SYSTEM"),),
     "apply/compress/prompt=strength": (Sentence("SYSTEMS[strength]", compress.SYSTEMS[ApplyPrompt.STRENGTH], "the system message in place of SYSTEM"),),
     "apply/compress/prompt=order": (Sentence("SYSTEMS[order]", compress.SYSTEMS[ApplyPrompt.ORDER], "the system message in place of SYSTEM"),),
+    "apply/compress/prompt=support": (Sentence("SYSTEMS[support]", compress.SYSTEMS[ApplyPrompt.SUPPORT], "the system message in place of SYSTEM"),),
     "apply/rewrite": (Sentence("SYSTEM", rewrite.SYSTEM), Sentence("PROMPT", rewrite.PROMPT, "every write but the first of an empty entry")),
     "apply/rewrite/prompt=purpose": (
         Sentence("SYSTEMS[purpose]", rewrite.SYSTEMS[ApplyPrompt.PURPOSE], "the system message in place of SYSTEM"),
@@ -341,9 +345,14 @@ SENTENCES: dict[str, tuple[Sentence, ...]] = {
         Sentence("SYSTEMS[order]", rewrite.SYSTEMS[ApplyPrompt.ORDER], "the system message in place of SYSTEM"),
         Sentence("NEUTRAL", rewrite.NEUTRAL, "the user message in place of PROMPT"),
     ),
+    "apply/rewrite/prompt=support": (
+        Sentence("SYSTEMS[support]", rewrite.SYSTEMS[ApplyPrompt.SUPPORT], "the system message in place of SYSTEM"),
+        Sentence("NEUTRAL", rewrite.NEUTRAL, "the user message in place of PROMPT"),
+    ),
     "backward/llm": (Sentence("SYSTEM", llm_backward.SYSTEM), Sentence("PROMPT", llm_backward.PROMPT, "one call per step with feedback")),
     "feedback/llm": (Sentence("SYSTEM", joint_loss.SYSTEM), Sentence("PROMPT", joint_loss.PROMPT)),
     "actor_loss/llm/track": (Sentence("TRACK", actor_loss.TRACK, "in the lesson request"),),
+    "actor_loss/llm/prompt=unknown": (Sentence("UNKNOWN_MOVES", actor_loss.UNKNOWN_MOVES, "after the evidence sentence of SYSTEM / SYSTEM_ALONE"),),
     "actor_loss/llm/prompt=factual": (
         Sentence("SYSTEM_FACTUAL", actor_loss.SYSTEM_FACTUAL, "the system message in place of SYSTEM / SYSTEM_ALONE"),
         Sentence("LESSON_FACTUAL", actor_loss.LESSON_FACTUAL, "the lesson request in place of LESSON"),

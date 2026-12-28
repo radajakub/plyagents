@@ -263,3 +263,24 @@ def test_the_order_prompt_is_the_strength_prompt_and_that_order_carries_no_evide
         assert order.replace(f" {ORDER}", "") == strength
     assert "order" in ORDER and "recent" in ORDER
     assert not any(word in ORDER.lower() for word in ("count", "how many", "number", "majority", "times", "tally"))
+
+
+def test_the_support_prompt_is_the_order_prompt_and_what_one_move_says_of_the_others(stub_calls, services):
+    # prompt=support (mem-18): order and one sentence, results with one move say nothing of the moves not yet played; for both LLM Applies; rewrite's
+    # user message is order's; states what should hold, with no method and no form (no count, no "try")
+    from plyagents.textrl.apply.compress import SUPPORT
+
+    for kind in ("compress", "rewrite"):
+        assert APPLIES.config(f"{kind}[model=metacentrum:gpt-oss-120b,prompt=support]").to_string() == f"{kind}[model=metacentrum:gpt-oss-120b,prompt=support]"
+    systems, users = {}, {}
+    for name, prompt in (("order", ApplyPrompt.ORDER), ("support", ApplyPrompt.SUPPORT)):
+        calls, _, shortened = stub_calls(["kept"])
+        _write(CompressApply(MODEL, prompt=prompt), KeyedMemory({"z": Entry("x" * 40)}), [("z", "one")], calls)
+        calls, _, rewritten = stub_calls(["new notes"])
+        _write(RewriteApply(MODEL, prompt), KeyedMemory({"z": Entry("old")}), [("z", "one")], calls)
+        systems[name] = (shortened[0].system_message, rewritten[0].system_message)
+        users[name] = rewritten[0].prompt_message
+    assert users["support"] == users["order"]
+    for order, support in zip(systems["order"], systems["support"], strict=True):
+        assert support.replace(f" {SUPPORT}", "") == order
+    assert not any(word in SUPPORT.lower() for word in ("count", "how many", "number", "times", "tally", "try", "not tried"))

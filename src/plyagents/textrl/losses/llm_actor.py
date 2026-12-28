@@ -53,6 +53,11 @@ ESTIMAND_V = (
 )
 # with `history`: how much the earlier games say, so a move never tried is not judged from the prior
 EVIDENCE = " The more earlier games a move has in a situation, the surer the comparison; a move not yet played there has no evidence either way."
+# prompt=unknown (mem-18, Jakub 2026-12-28): what the lessons should do about moves with unknown results, stated by the aim, not as a method (no count, no "try")
+UNKNOWN_MOVES = (
+    " A good result does not make a move better than moves whose results are not yet known; the agent's aim needs its notes to leave it able to find a"
+    " better move than the one it has played."
+)
 SYSTEM = "You judge the moves an agent played in a game, by what a critic says of them.{estimand}{evidence}" + NOTES + GOAL
 # without a critic (critic=none: every assessment empty), the moves are judged by how the game went, and with `history` also by the earlier games
 SYSTEM_ALONE = "You judge the moves an agent played in a game, by how the game went{earlier}.{estimand}{evidence}" + NOTES + GOAL
@@ -191,7 +196,10 @@ class LLMActorLoss(LLMLoss, ActorLoss):
             return SYSTEM_FACTUAL
         criticised = _criticised(assessments)
         moves = "q" in self.inputs or (criticised and any(assessment.moves for assessment in assessments))
-        judged = {"estimand": estimand(moves, criticised or "delta" in self.inputs), "evidence": EVIDENCE if "history" in self.inputs else ""}
+        judged = {
+            "estimand": estimand(moves, criticised or "delta" in self.inputs),
+            "evidence": (EVIDENCE if "history" in self.inputs else "") + (UNKNOWN_MOVES if self.prompt is ActorLossPrompt.UNKNOWN else ""),
+        }
         return SYSTEM.format(**judged) if criticised else SYSTEM_ALONE.format(earlier=EARLIER if "history" in self.inputs else "", **judged)
 
     def _critic(
@@ -283,5 +291,9 @@ class LLMActorLoss(LLMLoss, ActorLoss):
         limit = f", lessons of at most {self.lesson_chars} characters" if self.lesson_chars is not None else ""
         calls = "one call per game" if self.whole_game else "one call per step, shown that step alone"
         shown = "+".join(name for name in INPUTS if name in self.inputs) or NO_INPUTS
-        style = "; factual move-and-outcome lessons" if self.prompt is ActorLossPrompt.FACTUAL else ""
+        style = {
+            ActorLossPrompt.DEFAULT: "",
+            ActorLossPrompt.FACTUAL: "; factual move-and-outcome lessons",
+            ActorLossPrompt.UNKNOWN: "; told a good result does not beat moves not yet known",
+        }[self.prompt]
         return f"{self.model.to_string()} grades every move by the critic's assessment, {calls}, also shown {shown}{limit}{style}"

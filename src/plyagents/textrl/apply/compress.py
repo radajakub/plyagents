@@ -32,12 +32,18 @@ STRENGTH = (
 # prompt=order (mem-12, Jakub 2026-12-09): strength and that the order of the games carries no evidence, against the recency wording of mem-10 and
 # mem-11 ("though 9 recent games now contradict this"); a meaning, still no method or form
 ORDER = "The order of the games does not matter: a recent lesson is no stronger evidence than an earlier one."
+# prompt=support (mem-18, Jakub 2026-12-28): the order prompt and what the strength of advice means for moves not yet played, with no method or form
+SUPPORT = (
+    "Advice is only as strong as the evidence behind it: results with one move say nothing about the moves not yet played, so the notes should not"
+    " present a move as the best one before the others are known."
+)
 SYSTEMS = {
     ApplyPrompt.PLAIN: SYSTEM,
     ApplyPrompt.PURPOSE: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} Answer with the shortened notes only.",
     ApplyPrompt.COUNTS: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} {COUNTS} Answer with the shortened notes only.",
     ApplyPrompt.STRENGTH: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} {STRENGTH} Answer with the shortened notes only.",
     ApplyPrompt.ORDER: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} {STRENGTH} {ORDER} Answer with the shortened notes only.",
+    ApplyPrompt.SUPPORT: f"You shorten the notes an agent keeps about one situation in a game. {PURPOSE} {STRENGTH} {ORDER} {SUPPORT} Answer with the shortened notes only.",
 }
 PROMPT = """Shorten these notes to at most {keep} characters.
 
@@ -137,5 +143,6 @@ class CompressApply(Apply):
             ApplyPrompt.COUNTS: "; told what the notes are for and to count",
             ApplyPrompt.STRENGTH: "; told what the notes are for and that agreement strengthens and contradiction weakens the advice",
             ApplyPrompt.ORDER: "; told what the notes are for, that agreement strengthens and contradiction weakens the advice, and that order does not matter",
+            ApplyPrompt.SUPPORT: "; told what the notes are for, that agreement strengthens and contradiction weakens the advice, that order does not matter, and that results with one move say nothing of the others",
         }[self.prompt]
         return f"compress: {self.model.to_string()} shortens the entry to (1 - alpha) B characters, then the lesson is appended{reduce}"

@@ -54,12 +54,14 @@ class ApplyPrompt(ExtendedEnum):
     # what an LLM Apply's system message says about the notes: nothing (plain); what they are and what they are for, with no rule on how to shorten
     # or combine them (purpose, mem-6c); or that and an explicit method, a count per move (counts, the mem-6c ablation); or that and what an update
     # means, agreeing lessons strengthen and contradicting ones weaken the advice, with no method or form (strength, mem-10); or that and that the
-    # order of the games carries no evidence (order, mem-12); a new wording is a new value
+    # order of the games carries no evidence (order, mem-12); or that and that results with one move say nothing of the moves not yet played (support,
+    # mem-18); a new wording is a new value
     PLAIN = "plain"
     PURPOSE = "purpose"
     COUNTS = "counts"
     STRENGTH = "strength"
     ORDER = "order"
+    SUPPORT = "support"
 
 
 class ExploreLevel(ExtendedEnum):
@@ -124,9 +126,11 @@ class ActorLossType(ExtendedEnum):
 
 class ActorLossPrompt(ExtendedEnum):
     # how the LLM actor loss frames its lessons: default (judges moves against alternatives and writes actionable advice, or no lesson);
-    # factual (records the move played and the outcome it led to in this game, without strategy advice or guessing prior game counts)
+    # factual (records the move played and the outcome it led to in this game, without strategy advice or guessing prior game counts); unknown (as
+    # default, and that a good result does not make a move better than moves whose results are not known, mem-18)
     DEFAULT = "default"
     FACTUAL = "factual"
+    UNKNOWN = "unknown"
 
 
 class CriticLossType(ExtendedEnum):
