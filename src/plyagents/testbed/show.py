@@ -32,11 +32,14 @@ def chain_line(replicate: int, samples: list[dict[str, Any]]) -> str:
 
 
 def press_text(record: dict[str, Any]) -> str:
-    reasoning = record.get("reasoning_trace") or record.get("reasoning") or ""
-    answer = record.get("full_output") or record.get("output") or ""
+    # a game cell keeps the player's step data under "step" (reasoning, answer, prompt); the results a counts level shows are in the prompt, not "info"
+    step = record.get("step") or {}
+    reasoning = step.get("reasoning_trace") or record.get("reasoning") or ""
+    answer = step.get("full_output") or record.get("output") or ""
+    results = "\n".join(line for line in str(step.get("prompt_message", "")).splitlines() if line.startswith("Results"))
     return (
         f"\n--- {record['cell']} r{record.get('replicate', 0)} game {record['game']}: {record['action']} {record.get('outcome')}\n"
-        f"[information line]\n{record.get('info') or '-'}\n[reasoning]\n{reasoning or '-'}\n[answer]\n{answer or '-'}"
+        f"[information line]\n{record.get('info') or results or '-'}\n[reasoning]\n{reasoning or '-'}\n[answer]\n{answer or '-'}"
     )
 
 

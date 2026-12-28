@@ -21,8 +21,9 @@ def test_show_prints_the_chains_and_the_chosen_presses(tmp_path: Path, monkeypat
         pressed = {0: [("<C3>", "lost"), ("<C5>", "drawn"), ("<C5>", "drawn")], 1: [("<C3>", "lost"), ("<C4>", "won"), (None, None)]}
         for replicate, presses in pressed.items():
             for sample, (action, outcome) in enumerate(presses):
-                record = {"cell": CELL, "replicate": replicate, "game": sample + 1, "action": action, "outcome": outcome, "info": f"Results: game {sample}"}
-                record |= {"reasoning_trace": f"think r{replicate} g{sample + 1}", "full_output": f"answer {action}"}
+                # as testbed sample saves a game cell: the step data under "step", the results of a counts level in the prompt
+                step = {"reasoning_trace": f"think r{replicate} g{sample + 1}", "full_output": f"answer {action}", "prompt_message": f"Board\nResults: game {sample}\nMove?"}
+                record = {"cell": CELL, "replicate": replicate, "game": sample + 1, "action": action, "outcome": outcome, "info": None, "step": step}
                 records.put(Path("analysis/run"), record, CELL, f"replicate_{replicate}", f"sample_{sample}.json")
         argv = ["plyagents-testbed", "show", "--results", "analysis/run", "--cells", CELL, "--replicates", "1", "--games", "2-3", "--out", "analysis/show.txt"]
         monkeypatch.setattr(sys, "argv", argv)
