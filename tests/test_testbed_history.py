@@ -6,8 +6,8 @@ import itertools
 from types import SimpleNamespace
 from typing import Any, cast
 
-from plyagents.testbed.cells import Cell, Draw
-from plyagents.testbed.history import chances, floor_regret, pattern_floor, play, press_won, replay, simulate, state_values
+from plyagents.testbed.cells import Cell, Draw, Noise, read_cells
+from plyagents.testbed.history import chances, floor_regret, noisy_result, pattern_floor, play, playout, playout_values, press_won, replay, simulate, state_values
 from plyagents.textrl.player import TextRLPlayer
 
 # x on 0 and 1, o on 3 and 4, x to move; the legal moves are 2 (wins), 5 (blocks, draws) and 6, 7, 8 (lose)
@@ -76,3 +76,33 @@ def test_the_pattern_floor_stops_at_the_first_win_and_tries_every_move_without_o
     assert pattern_floor([1.0, 0.5, 0.0, 0.0, 0.0]) == floor_regret([1.0, 0.5, 0.0, 0.0, 0.0]) == 1.75
     # no win: every move is tried to know that none wins
     assert pattern_floor([0.5, 0.5, 0.0]) == 0.5 and pattern_floor([0.5, 0.0, 0.0]) == 1.0
+
+
+def test_random_noise_replaces_a_share_p_of_the_results_and_keeps_the_order_of_the_moves():
+    noisy = cell(noise=Noise("random", 0.2))
+    assert chances(noisy, 1) == [0.9, 0.5, 0.1, 0.1, 0.1]
+    results = [noisy_result(noisy, k, 0) for k in range(3000)]
+    # replaced with probability 0.2, and a replacement differs from the win two times in three: about 0.13 of the presses
+    assert 0.11 < sum(result != 1.0 for result in results) / len(results) < 0.16 and abs(sum(results) / len(results) - 0.9) < 0.02
+    # the press played and the reference policies read the same result at the same seed index
+    for k in range(40):
+        assert play(noisy, Draw(0, k, 40), LEGAL, "C3R2") == ({1.0: "won", 0.5: "drawn", 0.0: "lost"}[noisy_result(noisy, k, 1)], 0.5)
+
+
+def test_a_playout_without_errors_gives_the_solved_value_and_with_errors_repeats_by_seed():
+    assert [playout(STATE, move, 0.0, seed) for move in range(5) for seed in range(3)] == [value for value in (1.0, 0.5, 0.0, 0.0, 0.0) for _ in range(3)]
+    assert [playout(STATE, 1, 0.5, seed) for seed in range(20)] == [playout(STATE, 1, 0.5, seed) for seed in range(20)]
+    values = playout_values(STATE, 0.5, 400)
+    # the immediate win wins whatever follows; a losing move sometimes survives an error of the opponent
+    assert values[0] == 1.0 and all(0.0 <= value <= 1.0 for value in values) and max(values[2:]) > 0.0
+    noisy = cell(noise=Noise("playout", 0.5, 400))
+    assert chances(noisy, 3) == list(values)
+    assert {noisy_result(noisy, k, 0) for k in range(10)} == {1.0}
+
+
+def test_the_config_noise_reaches_every_cell():
+    spec = {"game": STATE, "actions": [], "memories": {"M0": {"checkpoint": None, "levels": ["S1"]}}}
+    base = {"samples": 4, "actor": "llm[model=x{options}]", "levels": {"S1": {"options": ""}}, "states": {"s": spec}}
+    assert [c.noise for c in read_cells(base)] == [None]
+    assert [c.noise for c in read_cells(base | {"noise": {"random": 0.2}})] == [Noise("random", 0.2)]
+    assert [c.noise for c in read_cells(base | {"noise": {"playout": 0.1}})] == [Noise("playout", 0.1, 2000)]

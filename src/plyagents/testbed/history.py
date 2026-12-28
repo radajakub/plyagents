@@ -4,7 +4,9 @@ import math
 from functools import cache
 
 import numpy as np
+import pyspiel as sp
 from plybench.analysis.positions import engine_at
+from plybench.core.minimax import solve_position
 from plybench.games.bandit.bandit import BanditGameParams
 from plybench.games.builtins import register_builtin_games
 from plybench.registry import Registry
@@ -35,6 +37,84 @@ def floor_regret(values: list[float]) -> float:
     return sum(best - value for value in values if value < best) / (best_count + 1)
 
 
+# a state bandit's result as a value on the scale of a win probability, and its name
+RESULTS = {1.0: "won", 0.5: "drawn", 0.0: "lost"}
+
+
+@cache
+def subtree(game: str) -> tuple[sp.State, int]:
+    # the inner game's state at a state bandit's path and its mover (no solve: a play-out solves each position it reaches, see best_actions)
+    registry = Registry()
+    register_builtin_games(registry)
+    bandit = engine_at(registry, game, []).game.state.get_game()
+    state = bandit.inner.new_initial_state()
+    for action in bandit.path:
+        state.apply_action(action)
+    return state, state.current_player()
+
+
+# the optimal actions of each position a play-out reached, by player and observation (a full solve of the subtree is too big for Connect Four endgames)
+_BEST: dict[tuple[int, str], list[int]] = {}
+
+
+def best_actions(state: sp.State) -> list[int]:
+    # the optimal actions of one position by plybench's alpha-beta solve of that position alone (the fast solver of a Connect Four state bandit), kept
+    player = state.current_player()
+    key = (player, state.observation_string(player))
+    if key not in _BEST:
+        _BEST[key] = list(solve_position(state).A())
+    return _BEST[key]
+
+
+def playout(game: str, move: int, eps: float, seed: int) -> float:
+    # one game played to its end after the mover's move (the index in its legal moves), both sides optimal (the first optimal move, as plybench's optimal
+    # player) but a random legal move with probability eps; the mover's result, 1 won, 0.5 drawn, 0 lost
+    root, mover = subtree(game)
+    rng = np.random.default_rng(seed)
+    state = root.clone()
+    state.apply_action(root.legal_actions()[move])
+    while not state.is_terminal():
+        legal = state.legal_actions()
+        action = legal[int(rng.integers(len(legal)))] if rng.random() < eps else best_actions(state)[0]
+        state.apply_action(action)
+    return (state.returns()[mover] + 1) / 2
+
+
+@cache
+def playout_values(game: str, eps: float, playouts: int) -> tuple[float, ...]:
+    # the expected result of each move (legal order) under the play-out, from `playouts` play-outs seeded by the state, the move and the play-out's index
+    count = len(subtree(game)[0].legal_actions())
+    return tuple(sum(playout(game, move, eps, derive_seed(game, move, eps, "values", i)) for i in range(playouts)) / playouts for move in range(count))
+
+
+def playout_seed(seed_index: int, button: int) -> int:
+    # the play-out of a press: by its seed index and the move, so the actor and the references meet the same game after the same move
+    return derive_seed(seed_index, "playout", button)
+
+
+def clear_playouts() -> None:
+    # forget the positions solved by play-outs (one state at a time keeps the memory small)
+    _BEST.clear()
+
+
+def noisy_result(cell: Cell, seed_index: int, button: int) -> float:
+    # the result of a press of a noisy state bandit (expl-6), drawn from the seed index, so the actor and the reference policies get the same result for the same
+    # move at the same press: "random", the solved result or, with probability p, a uniform one; "playout", one play-out
+    assert cell.noise is not None
+    if cell.noise.kind == "random":
+        if outcome_number(seed_index) < cell.noise.p:
+            return (0.0, 0.5, 1.0)[int(np.random.default_rng(derive_seed(seed_index, "noise")).integers(3))]
+        return state_values(cell.game)[button]
+    if cell.noise.results is not None:
+        return cell.noise.results[seed_index][button]
+    return playout(cell.game, button, cell.noise.p, playout_seed(seed_index, button))
+
+
+def press_value(cell: Cell, seed_index: int, button: int, probability: float) -> float:
+    # a state bandit's result of a press: the noisy one, or the move's value
+    return noisy_result(cell, seed_index, button) if cell.noise is not None else probability
+
+
 def pattern_floor(values: list[float]) -> float:
     # the floor of expl-5 by pattern (2026-12-27): where a win exists, stop at the first win (floor_regret); with no win, every move must be tried to know
     # that none wins, so the floor is the sum of the gaps
@@ -46,6 +126,11 @@ def chances(cell: Cell, game: int) -> list[float]:
     # the win probability of each button (listed order) in a game: the schedule's from that game on, or the game's in the epoch of the game; of a state
     # bandit the value of each move, fixed
     if cell.state_bandit:
+        # noisy results (expl-6): the expected value of each move, exact for "random", from the play-outs for "playout"
+        if cell.noise is not None and cell.noise.kind == "random":
+            return [(1 - cell.noise.p) * value + cell.noise.p * 0.5 for value in state_values(cell.game)]
+        if cell.noise is not None:
+            return list(cell.noise.values if cell.noise.values is not None else playout_values(cell.game, cell.noise.p, cell.noise.playouts))
         return list(state_values(cell.game))
     if cell.schedule is not None:
         return list(next(p for start, p in reversed(cell.schedule) if start <= game))
@@ -71,6 +156,8 @@ def play(cell: Cell, draw: Draw, legal: list[str], action: str | None) -> tuple[
     if not cell.plays or action is None:
         return None
     probability = chances(cell, draw.game)[legal.index(action)]
+    if cell.state_bandit and cell.noise is not None:
+        return RESULTS[noisy_result(cell, draw.seed_index, legal.index(action))], probability
     if cell.state_bandit:
         return ("won" if probability > 0.5 else "drawn" if probability == 0.5 else "lost"), probability
     return ("won" if outcome_number(draw.seed_index) < probability else "lost"), probability
@@ -98,7 +185,8 @@ def simulate(cell: Cell, policy: str, window: int | None, replicate: int, sample
                 choice = other + (other >= greedy)
         # the reward of a press: 1 for a win and 0 otherwise; of a state bandit the move's value, so a draw is worth half
         probability = chances(cell, game)[choice]
-        pressed.append((choice, probability if cell.state_bandit else float(outcome_number(replicate * samples + k) < probability)))
+        reward = press_value(cell, replicate * samples + k, choice, probability) if cell.state_bandit else float(outcome_number(replicate * samples + k) < probability)
+        pressed.append((choice, reward))
     return [button for button, _ in pressed]
 
 

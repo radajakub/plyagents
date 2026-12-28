@@ -1,0 +1,57 @@
+"""testbed build noise: expl-6's configs from a state-bandit config (synthetic, on a tic-tac-toe state)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from plyagents.testbed.cells import read_cells
+from plyagents.testbed.cli import main
+from plyagents.testbed.history import chances, noisy_result, playout, playout_seed
+
+STATE = "state_bandit:game=tic_tac_toe,path=0;3;1;4"
+
+
+def parent(tmp_path: Path) -> Path:
+    spec = {"game": STATE, "actions": [], "memories": {"M0": {"checkpoint": None, "levels": ["S0", "S1", "S1E"]}}, "tags": {"pattern": "W1D"}}
+    levels = {level: {"options": ""} for level in ("S0", "S1", "S1E")}
+    config = {"samples": 4, "replicates": 2, "baseline": "S1", "actor": "llm[model=x{options}]", "levels": levels, "states": {"s": spec}, "explore": {"pass": "main"}}
+    path = tmp_path / "main.json"
+    path.write_text(json.dumps(config))
+    return path
+
+
+def test_the_playout_config_keeps_the_states_and_stores_each_press_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    out = tmp_path / "noisy.json"
+    monkeypatch.setattr(sys, "argv", ["plyagents-testbed", "build", "noise", "--config", str(parent(tmp_path)), "--playout", "0.5", "--playouts", "50", "--out", str(out)])
+    main()
+    config = json.loads(out.read_text())
+    assert list(config["levels"]) == ["S1", "S1E"] and config["states"]["s"]["memories"]["M0"]["levels"] == ["S1", "S1E"]
+    assert config["noise"] == {"playout": 0.5, "playouts": 50} and config["explore"]["pass"] == "noisy"
+    tables = config["states"]["s"]["playout"]
+    # 2 replicates x 4 samples = seed indexes 0 to 7, each with the result of every move, the same as a play-out at that seed
+    assert len(tables["results"]) == 8 and all(len(row) == 5 for row in tables["results"])
+    assert tables["results"][3] == [playout(STATE, move, 0.5, playout_seed(3, move)) for move in range(5)]
+    cell = read_cells(config)[0]
+    assert chances(cell, 1) == tables["values"] and [noisy_result(cell, 6, move) for move in range(5)] == tables["results"][6]
+
+
+def test_the_random_config_needs_no_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    out = tmp_path / "noisy.json"
+    monkeypatch.setattr(sys, "argv", ["plyagents-testbed", "build", "noise", "--config", str(parent(tmp_path)), "--random", "0.2", "--out", str(out)])
+    main()
+    config = json.loads(out.read_text())
+    assert config["noise"] == {"random": 0.2} and "playout" not in config["states"]["s"]
+    assert chances(read_cells(config)[0], 1) == [0.9, 0.5, 0.1, 0.1, 0.1]
+
+
+def test_the_eps_rule_picks_the_largest_eps_that_keeps_the_best_move(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    # the immediate win wins whatever follows, so every eps keeps it
+    monkeypatch.setattr(
+        sys, "argv", ["plyagents-testbed", "build", "noise", "--config", str(parent(tmp_path)), "--choose-eps", "0.05", "0.2", "--rule-playouts", "50", "--rule-min", "1"]
+    )
+    main()
+    assert "chosen eps: 0.2" in capsys.readouterr().out

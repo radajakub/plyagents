@@ -100,6 +100,29 @@ class Prompt:
 
 
 @dataclass(frozen=True)
+class Noise:
+    # noisy results of a state bandit (expl-6, the config's "noise"): "random", the solved result replaced by a uniform one (won, drawn, lost) with probability
+    # p ({"random": 0.2}); "playout", the game played to its end after the press by two players optimal but random with probability p, and the expected value
+    # of each move from `playouts` play-outs ({"playout": 0.1, "playouts": 2000}). A play-out config built by `testbed build noise` keeps, per state, the
+    # expected values and the result of each move at each seed index (the state's "playout"), so a run solves nothing; without them they are computed
+    kind: str
+    p: float
+    playouts: int = 2000
+    values: tuple[float, ...] | None = None
+    results: tuple[tuple[float, ...], ...] | None = None
+
+    @classmethod
+    def from_config(cls, value: dict[str, Any], tables: dict[str, Any] | None = None) -> Noise:
+        if "random" in value:
+            return cls("random", float(value["random"]))
+        if "playout" in value:
+            values = tuple(float(x) for x in tables["values"]) if tables is not None else None
+            results = tuple(tuple(float(x) for x in row) for row in tables["results"]) if tables is not None else None
+            return cls("playout", float(value["playout"]), int(value.get("playouts", 2000)), values, results)
+        raise ValueError(f"unknown noise {value!r}; known: {{'random': p}}, {{'playout': eps, 'playouts': n}}")
+
+
+@dataclass(frozen=True)
 class Cell:
     state: str
     memory: str
@@ -129,6 +152,8 @@ class Cell:
     writes: Writes | None = None
     # a prompt-only cell: the prompt in place of the game and the player; None: a game cell
     prompt: Prompt | None = None
+    # noisy results of a state bandit (the config's "noise"); None: the solved result, as before
+    noise: Noise | None = None
 
     @property
     def state_bandit(self) -> bool:
@@ -201,6 +226,7 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
                         setup.get("notes"),
                         Loop.from_config(setup["loop"]) if "loop" in setup else None,
                         Writes.from_config(setup["writes"]) if "writes" in setup else None,
+                        noise=Noise.from_config(config["noise"], spec.get("playout")) if "noise" in config else None,
                     )
                 )
     return cells

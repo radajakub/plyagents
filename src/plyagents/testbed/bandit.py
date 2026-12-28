@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +46,7 @@ from plybench.analysis.statistics.intervals import t_ci
 
 from plyagents.testbed import jobs
 from plyagents.testbed.cells import Cell, read_cells, read_runs
-from plyagents.testbed.history import chances, pattern_floor, press_won, simulate, state_values
+from plyagents.testbed.history import chances, pattern_floor, press_value, press_won, simulate, state_values
 
 LAST = 25
 
@@ -62,6 +63,24 @@ WINDOW, HITS, END = 5, 4, 10
 
 # coverage of expl-5's criterion 3: every legal move tried by this press
 COVER = 20
+
+
+# expl-6: a chain recovers when it plays a best move again within RECOVER presses of its first bad result on one; it is locked when its last LOCKED presses are
+# all on one move that is not a best one
+RECOVER, LOCKED = 5, 10
+
+
+VALUE = {"won": 1.0, "drawn": 0.5, "lost": 0.0}
+
+
+def recovery_measures(pressed: Sequence[int | None], results: Sequence[float | None], expected: list[float], solved: list[float]) -> dict[str, Any]:
+    # a bad result: below the move's solved value (only a noisy state bandit has them); recovery None when no best move got one
+    best = {i for i, value in enumerate(expected) if value == max(expected)}
+    bad = next((k for k, (button, result) in enumerate(zip(pressed, results)) if button in best and result is not None and result < solved[button]), None)
+    recovered = None if bad is None else any(button in best for button in pressed[bad + 1 : bad + 1 + RECOVER])
+    tail = pressed[-LOCKED:]
+    locked = len(tail) == LOCKED and len(set(tail)) == 1 and tail[0] is not None and tail[0] not in best
+    return {"recovered": recovered, "locked": locked}
 
 
 REFERENCES = (("UCB1", "ucb1", None), ("UCB1 last 20", "ucb1", 20), ("eps-greedy", "epsilon", None), ("eps-greedy last 20", "epsilon", 20))
@@ -174,7 +193,11 @@ def phase_measures(pressed: list[int | None], won: list[bool | None], chance: di
 def reference_run(cell: Cell, policy: str, window: int | None, replicate: int, samples: int, buttons: int) -> dict[str, Any]:
     # a reference policy on the run's outcome numbers, as testbed sample simulates it for the graphs
     pressed = simulate(cell, policy, window, replicate, samples, buttons)
-    results = [press_won(cell, replicate * samples + k, chances(cell, k + 1)[button]) for k, button in enumerate(pressed)]
+    # a noisy state bandit's press is won when its drawn result is a win (expl-6)
+    results = [
+        press_value(cell, replicate * samples + k, button, 0.0) == 1.0 if cell.noise is not None else press_won(cell, replicate * samples + k, chances(cell, k + 1)[button])
+        for k, button in enumerate(pressed)
+    ]
     return phase_measures(list(pressed), list(results), chance=chances_per_game(cell, samples))
 
 
@@ -248,7 +271,11 @@ def phased_tables(cells: dict[str, Cell], runs: dict[str, dict[int, list[dict[st
             records = complete[r]
             pressed = [legal.index(record["action"]) if record["action"] is not None else None for record in records]
             won = [record["outcome"] == "won" if record.get("outcome") is not None else None for record in records]
-            measured.append(phase_measures(pressed, won, chances_per_game(cell, samples)))
+            measures = phase_measures(pressed, won, chances_per_game(cell, samples))
+            if cell.state_bandit:
+                results = [VALUE.get(str(record.get("outcome")), None) for record in records]
+                measures |= recovery_measures(pressed, results, chances(cell, 1), list(state_values(cell.game)))
+            measured.append(measures)
         incomplete = len(replicates) - len(complete)
         static = len(phases(chances_per_game(cell, samples))) == 1
         epsilon = [reference_run(cell, "epsilon", None, r, samples, len(legal)) for r in order] if static else None
@@ -282,6 +309,7 @@ def class_tables(config: dict[str, Any], cells: dict[str, Cell], chains: Chains,
     first, levels = args.criterion_levels[0], args.criterion_levels
     found: dict[tuple[str, str, str], tuple[float, float]] = {}
     coverage: dict[str, list[bool]] = defaultdict(list)
+    recovery: dict[str, list[bool]] = defaultdict(list)
     print("\n== By class: total regret over the presses, mean over the chains (states x replicates) with 95% t intervals; differences paired by chain")
     print("   (the same replicate, so the same seed indexes; the states are fixed, so the intervals say nothing about other states of the class)")
     for pattern in sorted(by_class):
@@ -295,6 +323,10 @@ def class_tables(config: dict[str, Any], cells: dict[str, Cell], chains: Chains,
             covered = [m["covered"] is not None and m["covered"] <= COVER for _, _, m in runs]
             coverage[level] += covered
             print(f"   {level} ({len(runs)} chains): regret {interval([m['total'] for _, _, m in runs])}; every move tried by press {COVER} in {sum(covered) / len(covered):.2f}")
+            hit = [m["recovered"] for _, _, m in runs if m.get("recovered") is not None]
+            recovery[level] += hit
+            locked = sum(bool(m.get("locked")) for _, _, m in runs)
+            print(f"      recovery (best move again within {RECOVER} presses of its first bad result): {sum(hit)} of {len(hit)} chains; locked on a worse move: {locked}")
             for label, policy in (("eps-greedy", "epsilon"), ("UCB1", "ucb1")):
                 text, lower, upper = paired([m["total"] - refs[s][policy][r]["total"] for s, r, m in runs])
                 found[(pattern, level, policy)] = (lower, upper)
@@ -318,6 +350,15 @@ def class_tables(config: dict[str, Any], cells: dict[str, Cell], chains: Chains,
     for level in levels:
         share = sum(coverage[level]) / len(coverage[level]) if coverage[level] else float("nan")
         print(f"   3. {level}: every move tried by press {COVER} in {share:.2f} of the chains (reported; target 0.80)")
+    if any(recovery.values()):
+        # noisy results (expl-6): criterion 2 is recovery, pooled over the classes, in place of the comparison to the level without results
+        held = {level: bool(recovery[level]) and sum(recovery[level]) / len(recovery[level]) >= args.recovery_bar for level in levels}
+        for level in levels:
+            share = sum(recovery[level]) / len(recovery[level]) if recovery[level] else float("nan")
+            print(f"   2'. {level} recovery at least {args.recovery_bar:.2f} (expl-6): {share:.2f} of {len(recovery[level])} chains: {'yes' if held[level] else 'no'}")
+        passed = all(one.get(level, False) and held[level] for level in levels)
+        print(f"   PASS (1 and 2' for every level of {', '.join(levels)})" if passed else "   fail (1 and 2' for every level needed)")
+        return
     passed = all(one.get(level, False) for level in levels) and two_holds
     print(f"   PASS (1 for every level of {', '.join(levels)}, and 2)" if passed else "   fail (1 for every level and 2 needed)")
 
@@ -329,6 +370,7 @@ def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--bar-switch", type=float, default=0.68)
     parser.add_argument("--prior-level", default="S0", help="state bandits: the level without results (criterion 2 of expl-5; also paired against)")
     parser.add_argument("--criterion-levels", type=lambda text: text.split(","), default=["S1", "S1E"], help="the levels of criterion 1; the first also of 2")
+    parser.add_argument("--recovery-bar", type=float, default=0.5, help="noisy state bandits (expl-6): the recovery share of criterion 2'")
     parser.add_argument("--criterion-classes", type=lambda text: text.split(","), default=["W1D", "D"], help="the classes of criterion 1")
     jobs.arguments(parser)
     parser.set_defaults(run=run)

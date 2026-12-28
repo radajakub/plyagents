@@ -10,6 +10,7 @@ import pytest
 from plybench.common.store import FileStore, use_store
 
 from plyagents.testbed import records
+from plyagents.testbed.bandit import recovery_measures
 from plyagents.testbed.cells import Draw, read_cells, sample_parts
 from plyagents.testbed.cli import main
 
@@ -28,7 +29,8 @@ def pressed(level: str, replicate: int) -> list[str]:
     return ["C3R2", "C1R3", "C2R3", "C3R3"] + ["C3R1"] * (SAMPLES - 4)
 
 
-def write_run(tmp_path: Path) -> list[str]:
+def write_run(tmp_path: Path, bad: frozenset[tuple[str, int, int]] = frozenset()) -> list[str]:
+    # bad: (level, replicate, sample) presses written as lost (a noisy result)
     states = {name: {"game": STATE, "actions": [], "memories": {"M0": {"checkpoint": None, "levels": ["S0", "S1", "S1E"]}}, "tags": {"pattern": "W1"}} for name in ("a", "b")}
     levels = {level: {"options": ""} for level in ("S0", "S1", "S1E")}
     config = {"samples": SAMPLES, "replicates": REPLICATES, "replay": True, "baseline": "S1", "actor": "llm[model=x{options}]", "levels": levels, "states": states}
@@ -44,7 +46,7 @@ def write_run(tmp_path: Path) -> list[str]:
                     "game": sample + 1,
                     "legal": LEGAL,
                     "action": action,
-                    "outcome": outcome.get(action, "lost"),
+                    "outcome": "lost" if (cell.level, replicate, sample) in bad else outcome.get(action, "lost"),
                     "u": None,
                 }
                 records.put(Path("analysis/run"), record, *sample_parts(cell, Draw(replicate, sample, SAMPLES, REPLICATES)))
@@ -98,5 +100,50 @@ def test_analyse_bandit_plans_as_a_scripts_job(tmp_path: Path, monkeypatch: pyte
             main()
         plan = json.loads(capsys.readouterr().out)
         assert stop.value.code == 1 and plan["problems"] == ["no samples in analysis/run"] and plan["models"] == [] and plan["outputs"] == ["analysis/run.txt"]
+    finally:
+        use_store(None)
+
+
+def test_recovery_and_lock_in_read_the_bad_results_of_the_best_move():
+    expected, solved = [0.9, 0.5, 0.1], [1.0, 0.5, 0.0]
+    # a bad result on the best move at press 2, played again at press 4: recovered; no bad result: not counted
+    assert recovery_measures([0, 0, 1, 0] + [0] * 10, [1.0, 0.0, 0.5, 1.0] + [1.0] * 10, expected, solved) == {"recovered": True, "locked": False}
+    assert recovery_measures([0] * 12, [1.0] * 12, expected, solved) == {"recovered": None, "locked": False}
+    # after the bad result the chain stays on the draw: not recovered, and locked on a worse move
+    assert recovery_measures([0, 0] + [1] * 12, [1.0, 0.5] + [0.5] * 12, expected, solved) == {"recovered": False, "locked": True}
+    # a worse move's bad result does not count
+    assert recovery_measures([1, 0] + [0] * 10, [0.0, 1.0] + [1.0] * 10, expected, solved)["recovered"] is None
+
+
+def test_with_noise_the_verdict_reads_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    monkeypatch.chdir(tmp_path)
+    use_store(FileStore())
+    try:
+        argv = write_run(tmp_path)
+        config = json.loads((tmp_path / "config.json").read_text())
+        (tmp_path / "config.json").write_text(json.dumps(config | {"noise": {"random": 0.2}}))
+        # the synthetic outcomes are those written, not drawn: S1E wins at every press after its sweep, so no bad result on the best move
+        monkeypatch.setattr(sys, "argv", [*argv, "--criterion-levels", "S1"])
+        main()
+        out = capsys.readouterr().out
+        assert "recovery (best move again within 5 presses of its first bad result): 0 of 0 chains" in out
+        assert "2'. S1 recovery" not in out and "2. S1 below S0" in out
+    finally:
+        use_store(None)
+
+
+def test_with_noise_and_bad_results_criterion_2_is_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    monkeypatch.chdir(tmp_path)
+    use_store(FileStore())
+    try:
+        # S1's first press of the win (sample replicate + 1) is lost by noise; it keeps playing the win, so every chain recovers
+        argv = write_run(tmp_path, frozenset(("S1", r, r + 1) for r in range(REPLICATES)))
+        config = json.loads((tmp_path / "config.json").read_text())
+        (tmp_path / "config.json").write_text(json.dumps(config | {"noise": {"random": 0.2}}))
+        monkeypatch.setattr(sys, "argv", [*argv, "--criterion-levels", "S1"])
+        main()
+        out = capsys.readouterr().out
+        assert "recovery (best move again within 5 presses of its first bad result): 6 of 6 chains; locked on a worse move: 0" in out
+        assert "2'. S1 recovery at least 0.50 (expl-6): 1.00 of 6 chains: yes" in out
     finally:
         use_store(None)

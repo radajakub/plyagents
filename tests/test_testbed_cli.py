@@ -14,7 +14,9 @@ from plyagents.testbed import memory, records
 from plyagents.testbed.cli import main
 
 
-@pytest.mark.parametrize("command", [["sample"], ["build", "explore"], ["build", "memory"], ["analyse", "memory"], ["analyse", "bandit"], ["analyse", "policy"], ["show"]])
+@pytest.mark.parametrize(
+    "command", [["sample"], ["build", "explore"], ["build", "memory"], ["build", "noise"], ["analyse", "memory"], ["analyse", "bandit"], ["analyse", "policy"], ["show"]]
+)
 def test_every_command_has_help(command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     monkeypatch.setattr(sys, "argv", ["plyagents-testbed", *command, "--help"])
     with pytest.raises(SystemExit) as stop:

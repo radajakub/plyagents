@@ -4,6 +4,7 @@
     testbed build memory prior | memories | loop | budget | tally   write the configs of the memory line (tac mem-1 to mem-9)
     testbed build prompt --rung G0 ...                          write a rung of the prompt ladder (tac rand-7)
     testbed build explore --out <config.json>                   write the prior pass of exploration on game states (tac expl-5)
+    testbed build noise --config <config.json> --random P | --playout EPS   write a config with noisy results (tac expl-6)
     testbed analyse memory | bandit | policy ...               analyse saved samples: the memory line, bandit play (expl), a stated policy (rand)
     testbed show --results <folder> --cells <cell> ...          print saved samples: one line per chain, chosen presses in full (read only)
 
@@ -21,7 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 
-from plyagents.testbed import bandit, explore, memory, policy, prompts, sampling, show
+from plyagents.testbed import bandit, explore, memory, noise, policy, prompts, sampling, show
 
 
 def main() -> None:
@@ -33,6 +34,7 @@ def main() -> None:
     build = commands.add_parser("build", help="write the configs of an experiment line").add_subparsers(dest="line", required=True)
     memory.build_arguments(build.add_parser("memory", help="the memory line", description=memory.__doc__, formatter_class=raw).add_subparsers(dest="pass_", required=True))
     explore.build_arguments(build.add_parser("explore", help="the prior pass of exploration on game states (expl-5)", description=explore.__doc__, formatter_class=raw))
+    noise.arguments(build.add_parser("noise", help="the configs of expl-6: noisy results on state bandits", description=noise.__doc__, formatter_class=raw))
     prompts.build_arguments(build.add_parser("prompt", help="a rung of the prompt ladder (rand-7)", description=prompts.__doc__, formatter_class=raw))
     show.arguments(commands.add_parser("show", help="print saved samples: the chains and chosen presses in full", description=show.__doc__, formatter_class=raw))
     analyse = commands.add_parser("analyse", help="analyse saved samples").add_subparsers(dest="line", required=True)
