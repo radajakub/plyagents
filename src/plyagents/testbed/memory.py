@@ -133,8 +133,10 @@ NOISE = (
 )
 
 
-def config(states: dict[str, dict[str, Any]], samples: int, first_seed: int, meta: dict[str, Any], actor: str) -> dict[str, Any]:
-    return {"samples": samples, "first_seed": first_seed, "baseline": LEVEL, "actor": actor, "levels": {LEVEL: OPTIONS}, "states": states, "perfect_memory": meta}
+def config(states: dict[str, dict[str, Any]], samples: int, first_seed: int, meta: dict[str, Any], actor: str, levels: dict[str, str] | None = None) -> dict[str, Any]:
+    # the levels of the actor (mem-17: the loop's actor with the explore and results lines); the first is the baseline; None: E alone, as before
+    levels = levels or {LEVEL: OPTIONS}
+    return {"samples": samples, "first_seed": first_seed, "baseline": next(iter(levels)), "actor": actor, "levels": levels, "states": states, "perfect_memory": meta}
 
 
 def prior(args: argparse.Namespace) -> None:
@@ -288,10 +290,19 @@ def loop(args: argparse.Namespace) -> None:
             raise SystemExit(str(error)) from error
         if "reasoning" in shown:
             raise SystemExit("--explore with a --loss with inputs=...+reasoning: the reasoning recorded is for the actor's move, not the move played")
+    # the actor's levels (mem-17): NAME=OPTIONS each; none given: E (,frame=eval) alone, so older configs rebuild unchanged
+    if args.levels and not all("=" in level for level in args.levels):
+        raise SystemExit("give each level as NAME=OPTIONS, e.g. XE=,frame=online,explore=generic")
+    levels = dict(level.split("=", 1) for level in args.levels) if args.levels else None
+    names = list(levels) if levels is not None else [LEVEL]
+    if (args.no_entry or args.probe) and not args.loss:
+        raise SystemExit("--no-entry and --probe are for a loop with a --loss (mem-17)")
     op = PlyBench(LLMConfig())
     prior_config = json.loads(args.prior.read_text())
     earlier = json.loads(args.states_from.read_text())
     cache = load_or_solve(engine_at(op.registry, next(iter(earlier["states"].values()))["game"], []).game)
+    # the probe (mem-17): a second actor call each round with the entry alone, given as the actor's options and written as a player spec
+    probe = {"probe": f"textrl:actor={prior_config['actor'].replace('{options}', args.probe)}"} if args.probe else {}
     states: dict[str, dict[str, Any]] = {}
     for name, spec in earlier["states"].items():
         engine, _, numbers, best = best_moves(op.registry, spec["game"], spec["actions"], cache)
@@ -310,11 +321,18 @@ def loop(args: argparse.Namespace) -> None:
             # with a loss (mem-14) the loss writes each lesson in place of the oracle's (p is then the lies' share on top of it, 0 for mem-14):
             # loop<p>_<arm>_loss, or loop<p>_loss with the lessons appended
             # the critic only when given, so the mem-14 config rebuilds unchanged; the memory keeps mem-14's name, so the seeds of the cells are its seeds
-            loss = ({"loss": args.loss} if args.loss else {}) | ({"critic": "oracle"} if args.oracle_critic else {}) | ({"explore": args.explore} if args.explore else {})
+            loss = ({"loss": args.loss} if args.loss else {}) | ({"critic": "oracle"} if args.oracle_critic else {}) | ({"explore": args.explore} if args.explore else {}) | probe
             for p in args.p:
                 setup = {"p": p, "lessons": {x: texts[x] for x in sorted(numbers)}, "lies": lies} | apply | loss
                 tag = "_".join(part for part in ("" if arm == "none" else arm, "loss" if args.loss else "") if part)
-                memories_spec[f"loop{round(p * 100)}" + (f"_{tag}" if tag else "")] = {"loop": setup, "levels": [LEVEL]}
+                memories_spec[f"loop{round(p * 100)}" + (f"_{tag}" if tag else "")] = {"loop": setup, "levels": names}
+        # no entry (mem-17's reference): the actor sees the results line alone; no lesson is earned, so no loss, no Apply and no probe
+        if args.no_entry:
+            for p in args.p:
+                memories_spec[f"loop{round(p * 100)}_noentry"] = {
+                    "loop": {"p": p, "lessons": {x: texts[x] for x in sorted(numbers)}, "lies": lies, "entry": False},
+                    "levels": names,
+                }
         states[name] = {"game": spec["game"], "actions": spec["actions"], "class": spec["class"], "memories": memories_spec}
     meta = {"pass": "loop", "prior": str(args.prior), "states_from": str(args.states_from), "p": list(args.p), "chains": args.chains}
     # the arms only when an LLM Apply is among them, so the mem-5 config (no arms) rebuilds unchanged; the loss only when given (mem-13 unchanged)
@@ -322,7 +340,10 @@ def loop(args: argparse.Namespace) -> None:
     meta |= {"loss": args.loss} if args.loss else {}
     meta |= {"oracle_critic": True} if args.oracle_critic else {}
     meta |= {"explore": args.explore} if args.explore else {}
-    out = config(states, args.rounds, args.first_seed, meta, prior_config["actor"]) | {"replicates": args.chains}
+    meta |= ({"levels": levels} if levels else {}) | ({"no_entry": True} if args.no_entry else {}) | ({"probe": args.probe} if args.probe else {})
+    # the results line (counts=results) shows the earlier rounds of the chain, fed to the actor's record before each sample (replay)
+    replay = {"replay": True} if levels and any("counts=results" in options for options in levels.values()) else {}
+    out = config(states, args.rounds, args.first_seed, meta, prior_config["actor"], levels) | {"replicates": args.chains} | replay
     args.out.write_text(json.dumps(out, indent=1) + "\n")
     print(f"{len(states)} states, p {list(args.p)}, {args.chains} chains of {args.rounds} rounds each; wrote {args.out}")
 
@@ -488,16 +509,19 @@ def analyse_printed(args: argparse.Namespace) -> None:
         for name, spec in memory_config["states"].items():
             kinds[name] = spec["class"]
             best[name] = best_moves(op.registry, spec["game"], spec["actions"], cache)[3]
-            for memory, setup in spec["memories"].items():
-                cell = samples.get(f"{name}_{memory}_{LEVEL}", [])
-                if len(cell) < memory_config["samples"]:
-                    missing += 1
-                    continue
-                records[(name, memory)], specs[(name, memory)] = cell, setup
-                entry = stored.get(results, f"{name}_{memory}_{LEVEL}", "entry.json")
-                if "writes" in setup and entry is not None:
-                    # the entry the Apply built (mem-6), for the lines it still holds
-                    specs[(name, memory)] = setup | {"entry": entry["entry"]}
+            for base, setup in spec["memories"].items():
+                # every level of the memory (mem-17); the config's baseline level keeps the memory's name, so older analyses print as before
+                for level in setup.get("levels", [LEVEL]):
+                    memory = base if level == memory_config.get("baseline", LEVEL) else f"{base}_{level}"
+                    cell = samples.get(f"{name}_{base}_{level}", [])
+                    if len(cell) < memory_config["samples"]:
+                        missing += 1
+                        continue
+                    records[(name, memory)], specs[(name, memory)] = cell, setup
+                    entry = stored.get(results, f"{name}_{base}_{level}", "entry.json")
+                    if "writes" in setup and entry is not None:
+                        # the entry the Apply built (mem-6), for the lines it still holds
+                        specs[(name, memory)] = setup | {"entry": entry["entry"]}
     if missing:
         print(f"{missing} cells not complete: left out")
     present = [memory for memory in MEMORIES + EXTRA if any(m == memory for _, m in records)]
@@ -620,6 +644,38 @@ def explore_lines(here: list[str], by_chain: dict[str, Any], best: dict[str, set
     print(f"   {'':9} unlocked (the actor's best in the last round at least 0.5) {sum(share >= 0.5 for share in last.values())} of {len(last)}: {per_state}")
 
 
+def probe_lines(here: list[str], by_chain: dict[str, Any], best: dict[str, set[str]], rounds: int, rng: np.random.Generator) -> None:
+    # mem-17: the probe, the actor asked with the entry alone each round (not played): its P(best) per round, over the second half of the rounds, and the
+    # states at 0.5 or more in the last round (unlocked); and the coverage of the moves played, the share of legal moves played by the last round
+    def best_share(name: str, r: int) -> float:
+        probed = [chain[r]["probe"] for chain in by_chain[name].values() if r in chain and chain[r].get("probe")]
+        return sum(probe["action"] in best[name] for probe in probed) / max(1, len(probed))
+
+    curve = [interval([best_share(name, r) for name in here], rng) for r in range(rounds)]
+    half = rounds // 2
+    late = [float(np.mean([best_share(name, r) for r in range(half, rounds)])) for name in here]
+    last = {name: best_share(name, rounds - 1) for name in here}
+    print(f"   {'':9} probe (the entry alone) best per round " + "; ".join(f"{r + 1}: {text}" for r, text in enumerate(curve)))
+    per_state = ", ".join(f"{name} {share:.2f}" for name, share in last.items())
+    print(f"   {'':9} probe rounds {half + 1}-{rounds} {interval(late, rng)}; unlocked {sum(share >= 0.5 for share in last.values())} of {len(last)}: {per_state}")
+
+
+def coverage_line(here: list[str], by_chain: dict[str, Any], rng: np.random.Generator) -> None:
+    # mem-17: the share of a state's legal moves played in a chain by its last round, mean over chains, then over states
+    covered = [
+        float(
+            np.mean(
+                [
+                    len({record["action"] for record in chain.values() if record["action"] is not None}) / len(next(iter(chain.values()))["legal"])
+                    for chain in by_chain[name].values()
+                ]
+            )
+        )
+        for name in here
+    ]
+    print(f"   {'':9} coverage (legal moves played by the last round) {interval(covered, rng)}")
+
+
 def judged_lines(here: list[str], by_chain: dict[str, Any], best: dict[str, set[str]], rng: np.random.Generator) -> None:
     # mem-14: the loop's loss against the oracle, per state then mean over states. The loss grades on five levels (mistake, dubious, neutral, good,
     # strong), the oracle on three (good for a best move): an error is a best move graded mistake or dubious, or a non-best move graded good or strong;
@@ -706,6 +762,10 @@ def loops(names: list[str], records: dict[tuple[str, str], list[dict[str, Any]]]
         print(f"   {'':9} last round minus 1 - p {difference(last, rng)} over {len(here)} states{lock}")
         if any(record.get("forced") for name in here for record in records[(name, memory)]):
             explore_lines(here, by_chain, best, rounds, rng)
+        if any(record.get("probe") for name in here for record in records[(name, memory)]):
+            probe_lines(here, by_chain, best, rounds, rng)
+        if "noentry" in memory or any(record.get("probe") for name in here for record in records[(name, memory)]):
+            coverage_line(here, by_chain, rng)
         if any(record["loop"].get("judged") for name in here for record in records[(name, memory)]):
             judged_lines(here, by_chain, best, rng)
         by_round[memory] = {
@@ -809,6 +869,9 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     four.add_argument("--compress-model", default="gemini:gemini-3.5-flash-lite[thinking_enabled=True]", help="the model of the LLM Apply")
     four.add_argument("--loss", help="an actor loss that writes the lessons in place of the oracle (mem-14), e.g. llm[model=...,inputs=outcome+history]")
     four.add_argument("--oracle-critic", action="store_true", help="show the loss every legal move's value under best play (mem-15, a diagnostic); needs inputs=...+q")
+    four.add_argument("--levels", nargs="+", help="the actor's levels as NAME=OPTIONS (mem-17), e.g. XE=,frame=online,explore=generic; default E=,frame=eval")
+    four.add_argument("--no-entry", action="store_true", help="also a memory loop<p>_noentry whose entry stays empty: the actor sees only its results line (mem-17)")
+    four.add_argument("--probe", help="the options of a second actor call each round with the entry alone (mem-17), e.g. ,frame=eval; not played")
     four.add_argument("--explore", help="code picks the move played in place of the actor (mem-16): etc or epsilon[e=0.3]; the actor's choice is kept")
     four.add_argument("--first-seed", type=int, default=5000)
     four.add_argument("--out", type=Path, required=True)

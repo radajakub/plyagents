@@ -31,6 +31,10 @@ class Loop:
     # who picks the move played (mem-16): "etc", code plays every legal move once in the first rounds of a chain, then the actor; "epsilon[e=0.3]",
     # code plays a uniformly drawn legal move with probability e in every round; None: the actor always. The actor is asked in every round either way
     explore: str | None = None
+    # whether a move earns a lesson (mem-17's reference: False, the entry stays empty and the actor sees only its results line)
+    entry: bool = True
+    # the player spec of a second actor call each round with the entry alone, not played (mem-17's probe of what the entry holds); None: no probe
+    probe: str | None = None
 
     def __post_init__(self) -> None:
         if self.explore is not None and self.explore != "etc" and EPSILON.fullmatch(self.explore) is None:
@@ -40,7 +44,18 @@ class Loop:
     def from_config(cls, setup: dict[str, Any]) -> Loop:
         lies = tuple((move, tuple(texts)) for move, texts in setup["lies"].items())
         scheduler = setup.get("scheduler", "constant[beta=0.5]")
-        return cls(float(setup["p"]), tuple(setup["lessons"].items()), lies, setup.get("apply"), scheduler, setup.get("loss"), setup.get("critic"), setup.get("explore"))
+        return cls(
+            float(setup["p"]),
+            tuple(setup["lessons"].items()),
+            lies,
+            setup.get("apply"),
+            scheduler,
+            setup.get("loss"),
+            setup.get("critic"),
+            setup.get("explore"),
+            bool(setup.get("entry", True)),
+            setup.get("probe"),
+        )
 
     def earned(self, draw: Draw, state: str, action: str) -> tuple[str, bool]:
         # the lesson the move earns, and whether it is a lie: one uniform number of the sample decides the lie, a second which one; seeded by the state

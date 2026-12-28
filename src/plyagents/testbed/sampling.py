@@ -37,6 +37,9 @@ records the entry it saw and the lesson it earned.
 With "explore" in the loop (mem-16: "etc", every legal move once in the first rounds of a replicate; "epsilon[e=0.3]", a uniformly drawn move with
 probability e) code plays the move in place of the actor, which is still asked: the sample keeps its move as "actor_action" with "forced": true, and
 the move played earns the lesson.
+With "replay" in the config a loop round records the outcome of the move played (its value under best play), so a results line shows the earlier rounds
+(mem-17); "entry": false keeps the entry empty (no lesson earned); "probe": "<player spec>" asks a second actor call each round with the entry alone,
+saved as "probe" and not played.
 
 A state {"prompt": {"outcomes": ["0", "1", ...]}, "levels": [...]} in place of a game is prompt-only (tac rand-7): each of its levels holds a "prompt"
 template, sent as it is with {u} filled in (no game, no player, no memory) to the config's "model" (plyllm, e.g. vllm:qwen-3.8-27b-fp8:max_tokens=4096)
@@ -63,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import re
 from collections import Counter
@@ -87,7 +91,7 @@ from pydantic import BaseModel, create_model
 from plyagents.testbed import records as stored
 from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_presses, loop_entry, read_cells, read_sample, sample_parts
 from plyagents.testbed.history import chances, info_line, play, replay, simulate, uniform, uses_uniform
-from plyagents.testbed.judge import judge_loop_move, loss_model, loss_prompt
+from plyagents.testbed.judge import judge_loop_move, loss_model, loss_prompt, oracle_verdict
 from plyagents.testbed.writes import apply_model, build_entry, loop_written_entry, write_loop_lesson
 from plyagents.textrl.actors.llm import LLMActor
 from plyagents.textrl.apply.base import SEPARATOR
@@ -208,6 +212,34 @@ async def prompt_once(llm: LLM, cell: Cell, draw: Draw) -> dict[str, Any]:
     }
 
 
+# the loop's outcome of a move by its value under best play
+OUTCOMES = {1.0: "won", 0.0: "drawn", -1.0: "lost"}
+
+
+def loop_outcome(cell: Cell, action: str | None) -> str | None:
+    # with replay a loop round records the outcome of the move played (won, drawn, lost: its value under best play, from the oracle lesson), so the
+    # results line of the next rounds shows it; without replay, or for a failed move, none (as before mem-17)
+    if cell.loop is None or not cell.replay or action is None:
+        return None
+    return OUTCOMES[oracle_verdict(dict(cell.loop.lessons)[action])[1]]
+
+
+async def probe_once(op: PlyBench, cell: Cell, draw: Draw, entry: str | None) -> dict[str, Any]:
+    # mem-17's probe: the actor of the loop's probe spec asked once with the entry alone (no results line, no instruction), seeded as the sample; what
+    # the entry would make it play, not played, not judged, not written
+    assert cell.loop is not None and cell.loop.probe is not None
+    probe = dataclasses.replace(cell, spec=cell.loop.probe, replay=False, info=None, instruction=None)
+    engine, player, observation, legal, _ = situation(op, probe, draw, [], entry)
+    output = await player(engine.game, observation, legal)
+    return {
+        "spec": cell.loop.probe,
+        "action": output.action.to_llm().string if output.action is not None else None,
+        "failure": output.failure.value if output.failure is not None else None,
+        "truncated": output.truncated,
+        "output_tokens": output.output_tokens,
+    }
+
+
 async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None, entry: str | None = None) -> dict[str, Any]:
     if cell.prompt is not None:
         return await prompt_once(op.llm, cell, draw)
@@ -221,34 +253,41 @@ async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press]
     if forced is not None:
         action, record = forced, record | {"action": forced}
     played = play(cell, draw, [move.to_llm().string for move in legal], action)
-    earned = cell.loop.earned(draw, cell.state, action) if cell.loop is not None and action is not None else None
-    return explored | {
-        "cell": cell.name,
-        "sample": draw.sample,
-        "replicate": draw.replicate,
-        "spec": cell.spec,
-        "instruction": cell.instruction,
-        "notes": entry if cell.loop is not None or cell.writes is not None else cell.notes,
-        "synthetic_notes": cell.notes is not None or cell.loop is not None or cell.writes is not None,
-        # the loop: the lesson this move earned for the next samples of the replicate, and whether it is a lie
-        "loop": {"p": cell.loop.p, "earned": earned[0] if earned else None, "lie": earned[1] if earned else None} if cell.loop is not None else None,
-        "game": draw.game,
-        "info": info,
-        "u": uniform(draw) if uses_uniform(cell) else None,
-        "legal": [move.to_llm().string for move in legal],
-        "action": action,
-        "outcome": played[0] if played is not None else None,
-        "win_probability": played[1] if played is not None else None,
-        # why the move failed (None when played) and whether the answer was cut at the output limit, so runaway reasoning is counted per cell
-        "failure": output.failure.value if output.failure is not None else None,
-        "finish_reason": output.finish_reason,
-        "truncated": output.truncated,
-        "input_tokens": output.input_tokens,
-        "output_tokens": output.output_tokens,
-        "reasoning_tokens": output.reasoning_tokens,
-        "llm_seed": output.llm_seed,
-        "step": record,
-    }
+    # a loop whose actor sees its results line (mem-17, replay): the round's outcome is the move's value under best play, the value the loss sees
+    outcome = played[0] if played is not None else loop_outcome(cell, action)
+    earned = cell.loop.earned(draw, cell.state, action) if cell.loop is not None and cell.loop.entry and action is not None else None
+    probed = {"probe": await probe_once(op, cell, draw, entry)} if cell.loop is not None and cell.loop.probe is not None and cell.loop.entry else {}
+    return (
+        explored
+        | probed
+        | {
+            "cell": cell.name,
+            "sample": draw.sample,
+            "replicate": draw.replicate,
+            "spec": cell.spec,
+            "instruction": cell.instruction,
+            "notes": entry if cell.loop is not None or cell.writes is not None else cell.notes,
+            "synthetic_notes": cell.notes is not None or cell.loop is not None or cell.writes is not None,
+            # the loop: the lesson this move earned for the next samples of the replicate, and whether it is a lie
+            "loop": {"p": cell.loop.p, "earned": earned[0] if earned else None, "lie": earned[1] if earned else None} if cell.loop is not None else None,
+            "game": draw.game,
+            "info": info,
+            "u": uniform(draw) if uses_uniform(cell) else None,
+            "legal": [move.to_llm().string for move in legal],
+            "action": action,
+            "outcome": outcome,
+            "win_probability": played[1] if played is not None else None,
+            # why the move failed (None when played) and whether the answer was cut at the output limit, so runaway reasoning is counted per cell
+            "failure": output.failure.value if output.failure is not None else None,
+            "finish_reason": output.finish_reason,
+            "truncated": output.truncated,
+            "input_tokens": output.input_tokens,
+            "output_tokens": output.output_tokens,
+            "reasoning_tokens": output.reasoning_tokens,
+            "llm_seed": output.llm_seed,
+            "step": record,
+        }
+    )
 
 
 def problems_of(op: PlyBench, cell: Cell) -> list[str]:
@@ -522,7 +561,11 @@ async def run(args: argparse.Namespace) -> None:
                     if cell.loop is not None and cell.loop.apply is not None:
                         written = (await write_loop_lesson(cast(LLM, echo), cell, draw, entry or "", saved["loop"]["earned"], len(earned)))[0] or None
                     earned.append(saved["loop"]["earned"])
-            print(f"\n== {cell.name}\n{echo.prompts[-1]}")
+            # a loop with a probe (mem-17) asks the probe last: the training prompt is the one before it
+            probe = cell.loop is not None and cell.loop.probe is not None and cell.loop.entry
+            print(f"\n== {cell.name}\n{echo.prompts[-2] if probe else echo.prompts[-1]}")
+            if probe:
+                print(f"\n-- the probe's prompt (the entry alone, not played)\n{echo.prompts[-1]}")
             if judged:
                 print(f"\n-- the loss's prompt for its last move\n{shown}")
         return

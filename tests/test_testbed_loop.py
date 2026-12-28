@@ -96,3 +96,81 @@ def test_the_analysis_counts_the_actors_choice_not_the_forced_move(capsys: pytes
     assert "best per round 1: 0.00" in out and "2: 0.50" in out
     assert "forced rounds 0.50" in out and "chains that played a best move 1.00" in out and "unlocked (the actor's best in the last round at least 0.5) 1 of 1: s 0.50" in out
     assert chosen(record(0, 0, "<a>", "<b>")) == "<b>" and chosen(record(0, 1, "<a>")) == "<a>"
+
+
+# mem-17: the actor's own exploration in the loop: the results line with the rounds' outcomes, a loop with no entry, and the probe of the entry alone
+ACTOR = "llm[model=gemini:gemini-3.5-flash-lite[thinking_enabled=True]{options}]"
+
+
+def own_cell(entry: bool = True, probe: bool = True) -> Any:
+    setup: dict[str, Any] = {"p": 0.0, "lessons": LESSONS, "lies": {move: [] for move in LESSONS}}
+    setup |= ({"probe": "textrl:actor=" + ACTOR.replace("{options}", ",frame=eval")} if probe else {}) | ({} if entry else {"entry": False})
+    config = {
+        "samples": 16,
+        "baseline": "XRE",
+        "actor": ACTOR,
+        "levels": {"XRE": ",frame=online,counts=results,explore=generic"},
+        "replay": True,
+        "states": {"s": {"game": "tic_tac_toe:", "actions": [1, 5, 2, 7], "memories": {"loop0": {"loop": setup, "levels": ["XRE"]}}}},
+    }
+    (cell,) = read_cells(config)
+    return cell
+
+
+def echo_op() -> tuple[Any, _EchoLLM]:
+    op = build_op(concurrency=1)
+    echo = _EchoLLM()
+    register_players(op.registry, cast(LLM, echo))
+    return op, echo
+
+
+def test_the_results_line_shows_the_rounds_outcomes_and_the_probe_sees_the_entry_alone() -> None:
+    op, echo = echo_op()
+    saved = asyncio.run(sample_once(op, own_cell(), Draw(0, 1, 16), [("<C1R2>", "drawn")], "NOTES: <C1R2> drew."))
+    training, probe = echo.prompts[-2:]
+    # training: the results line (the earlier round with its outcome), the entry and the explore line; the round's own outcome is recorded
+    assert "<C1R2> — once, 0 wins, 0 losses, 1 draw" in training and "NOTES: <C1R2> drew." in training and "Trying a move you are unsure about" in training
+    assert saved["outcome"] == "won" and saved["action"] == "<C1R1>" and saved["loop"]["earned"] == LESSONS["<C1R1>"]
+    # the probe: the same entry, no results line, no explore line; saved apart, the move played is the training call's
+    assert "NOTES: <C1R2> drew." in probe and "Results:" not in probe and "Trying a move" not in probe
+    assert saved["probe"]["action"] == "<C1R1>" and saved["probe"]["spec"].endswith(",frame=eval]")
+
+
+def test_a_loop_with_no_entry_earns_nothing_and_asks_no_probe() -> None:
+    op, echo = echo_op()
+    saved = asyncio.run(sample_once(op, own_cell(entry=False), Draw(0, 0, 16), [], None))
+    assert saved["loop"]["earned"] is None and "probe" not in saved and len(echo.prompts) == 1 and saved["outcome"] == "won"
+
+
+def test_a_loop_without_replay_records_no_outcome_as_before() -> None:
+    op, _ = echo_op()
+    (cell,) = read_cells(
+        {
+            "samples": 16,
+            "baseline": "E",
+            "actor": ACTOR,
+            "levels": {"E": ",frame=eval"},
+            "states": {
+                "s": {
+                    "game": "tic_tac_toe:",
+                    "actions": [1, 5, 2, 7],
+                    "memories": {"loop0": {"loop": {"p": 0.0, "lessons": LESSONS, "lies": {m: [] for m in LESSONS}}, "levels": ["E"]}},
+                }
+            },
+        }
+    )
+    saved = asyncio.run(sample_once(op, cell, Draw(0, 0, 16), [], None))
+    assert saved["outcome"] is None and "probe" not in saved
+
+
+def test_the_analysis_reads_the_probe_and_the_coverage(capsys: pytest.CaptureFixture[str]) -> None:
+    # two chains of two rounds on 3 legal moves; the probe plays the best move <a> in round 2 of one chain only
+    def probed(replicate: int, sample: int, action: str, probe: str) -> dict[str, Any]:
+        return record(replicate, sample, action) | {"legal": ["<a>", "<b>", "<c>"], "probe": {"action": probe}}
+
+    records = {("s", "loop0"): [probed(0, 0, "<b>", "<b>"), probed(1, 0, "<c>", "<b>"), probed(0, 1, "<a>", "<a>"), probed(1, 1, "<c>", "<b>")]}
+    loops(["s"], records, {"s": {"<a>"}}, np.random.default_rng(0))
+    out = capsys.readouterr().out
+    assert "probe (the entry alone) best per round 1: 0.00" in out and "2: 0.50" in out and "unlocked 1 of 1: s 0.50" in out
+    # chain 0 played <b>, <a> (2 of 3), chain 1 <c> twice (1 of 3): 0.50
+    assert "coverage (legal moves played by the last round) 0.50" in out
