@@ -11,6 +11,7 @@ import pytest
 from plyagents.testbed.cells import read_cells
 from plyagents.testbed.cli import main
 from plyagents.testbed.history import chances, noisy_result, playout, playout_seed
+from plyagents.testbed.noise import playout_tables
 
 STATE = "state_bandit:game=tic_tac_toe,path=0;3;1;4"
 
@@ -71,3 +72,10 @@ def test_the_build_plans_as_a_scripts_job_with_the_config_as_an_output(tmp_path:
     main()
     shown = capsys.readouterr().out
     assert json.loads(out.read_text())["noise"] == {"playout": 0.5, "playouts": 20} and "s: expected" in shown and text.read_text() == shown
+
+
+def test_states_built_in_parallel_are_the_same_as_built_one_by_one():
+    # every play-out is seeded by the state, the move and the seed index, so the processes and their order change nothing
+    games = {"a": STATE, "b": "state_bandit:game=tic_tac_toe,path=4", "c": "state_bandit:game=tic_tac_toe,path=0;4"}
+    assert playout_tables(games, 0.3, 30, list(range(6)), workers=3) == playout_tables(games, 0.3, 30, list(range(6)), workers=1)
+    assert list(playout_tables(games, 0.3, 5, [0], workers=2)) == ["a", "b", "c"]
