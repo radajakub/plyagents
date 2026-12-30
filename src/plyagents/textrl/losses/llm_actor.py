@@ -204,7 +204,8 @@ class LLMActorLoss(LLMLoss, ActorLoss):
         moves = "q" in self.inputs or (criticised and any(assessment.moves for assessment in assessments))
         judged = {
             "estimand": estimand(moves, criticised or "delta" in self.inputs),
-            "evidence": (EVIDENCE if "history" in self.inputs else "") + {ActorLossPrompt.UNKNOWN: UNKNOWN_MOVES, ActorLossPrompt.RESULTS: RESULTS_ONLY}.get(self.prompt, ""),
+            "evidence": (EVIDENCE if "history" in self.inputs else "")
+            + {ActorLossPrompt.UNKNOWN: UNKNOWN_MOVES, ActorLossPrompt.RESULTS: RESULTS_ONLY, ActorLossPrompt.SCOPE: RESULTS_ONLY + UNKNOWN_MOVES}.get(self.prompt, ""),
         }
         return SYSTEM.format(**judged) if criticised else SYSTEM_ALONE.format(earlier=EARLIER if "history" in self.inputs else "", **judged)
 
@@ -302,5 +303,6 @@ class LLMActorLoss(LLMLoss, ActorLoss):
             ActorLossPrompt.FACTUAL: "; factual move-and-outcome lessons",
             ActorLossPrompt.UNKNOWN: "; told a good result does not beat moves not yet known",
             ActorLossPrompt.RESULTS: "; told only results are evidence",
+            ActorLossPrompt.SCOPE: "; told only results are evidence and a good result does not beat moves not yet known",
         }[self.prompt]
         return f"{self.model.to_string()} grades every move by the critic's assessment, {calls}, also shown {shown}{limit}{style}"
