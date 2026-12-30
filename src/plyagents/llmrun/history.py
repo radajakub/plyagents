@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from plybench.common.enums import GameResults
 from plybench.utils.enums import ExtendedEnum
 from plyllm import LLMMessage
 
@@ -142,6 +143,19 @@ def start_of(buffer: Sequence[Unit], fixed: str, limit: int, chars_per_token: fl
                         raise too_small(now)
                     start += (history + 1) // 2
             return start
+
+
+class System(ExtendedEnum):
+    # the system prompt: llm, the game's own (plybench's LLM player, as learn-6 ran); online and eval, the TextRL actor's frame of that name (textrl/actors/prompt.py
+    # FRAMES), so a comparison with the TextRL actor differs in the memory and not in the system prompt
+    LLM = "llm"
+    ONLINE = "online"
+    EVAL = "eval"
+
+
+def ending(result: GameResults) -> str:
+    # what the model is told when a game is over, in front of the next game's first move: its result as plybench names it (a failed move is "my fail")
+    return f"Result of your previous game: {result.name.lower().replace('_', ' ')}."
 
 
 # what the model is told about the conversation, in the instructions: what it holds and that its start is cut when it is too long

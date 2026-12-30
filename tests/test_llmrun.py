@@ -14,10 +14,12 @@ from plybench.harness.training.training import TrainingHarness
 from plyllm import LLM, FailureKind, LLMCallError, LLMConfig, LLMMessage
 from scripted import ScriptedLLM
 
-from plyagents.llmrun.history import FRAME, Cut, Game, Turn, estimate, messages, notice, overflow, shrunk, start_of, units
+from plyagents.llmrun.history import FRAME, Cut, Game, System, Turn, estimate, messages, notice, overflow, shrunk, start_of, units
 from plyagents.llmrun.params import RunHistoryParams
 from plyagents.llmrun.player import RunHistoryPlayer
 from plyagents.llmrun.register import register_players
+from plyagents.textrl.actors.prompt import FRAMES
+from plyagents.textrl.enums import FrameLevel
 
 MODEL = "metacentrum:gpt-oss-120b"
 EPOCHS, TRAIN, TEST = 3, 4, 2
@@ -184,6 +186,28 @@ def test_the_player_is_registered_and_trained_games_are_appended_while_tested_ga
     # one system prompt for every call, and the ending of the earlier games in front of a game's first request (the first game of the run has none)
     assert len(set(stub.systems)) == 1
     assert any("Result of your previous game" in prompt for prompt in stub.prompts) and not any("Result of your previous game" in prompt for prompt in stub.prompts[:1])
+
+
+def test_the_system_option_reads_back_and_is_left_out_at_its_default():
+    plain = RunHistoryParams.from_string(f"model={MODEL},limit=2000")
+    assert plain.system is System.LLM and "system" not in plain.to_string()
+    online = RunHistoryParams.from_string(f"model={MODEL},limit=2000,system=online")
+    assert online.system is System.ONLINE and RunHistoryParams.from_string(online.to_string()) == online and online.path_suffix != plain.path_suffix
+    with pytest.raises(ValueError, match="Invalid llmrun system"):
+        RunHistoryParams.from_string(f"model={MODEL},limit=2000,system=train")
+
+
+@pytest.mark.parametrize(("option", "frame"), [("", None), (",system=online", FRAMES[FrameLevel.ONLINE]), (",system=eval", FRAMES[FrameLevel.EVAL])])
+def test_the_system_prompt_is_the_games_own_by_default_and_the_textrl_frame_when_named(tmp_path, monkeypatch, option, frame):
+    monkeypatch.chdir(tmp_path)
+    stub = _scripted()
+    asyncio.run(_harness(stub, 100_000, option).run(sync=True))
+    (system,) = set(stub.systems)
+    if frame is None:
+        # learn-6 as it ran: plybench's LLM player's system prompt, not a TextRL frame
+        assert system not in FRAMES.values() and system
+    else:
+        assert system == frame
 
 
 def test_a_small_limit_cuts_the_oldest_games_and_records_it(tmp_path, monkeypatch):

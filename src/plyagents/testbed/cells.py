@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from plybench.common.enums import GameResults
 from plybench.utils.seed import derive_seed
 
+from plyagents.llmrun.history import Game, Turn, ending
 from plyagents.testbed import records
 from plyagents.textrl.apply.base import SEPARATOR
 
@@ -180,6 +182,11 @@ class Cell:
         return self.epoch_games is not None or self.schedule is not None or self.state_bandit
 
     @property
+    def run_history(self) -> bool:
+        # the player is llmrun (a level's "spec"): each press asked with every earlier press of its chain as one conversation, rebuilt from the saved samples
+        return self.spec.startswith("llmrun:")
+
+    @property
     def name(self) -> str:
         return f"{self.state}_{self.memory}_{self.level}"
 
@@ -188,6 +195,7 @@ class Cell:
         # the line shows the earlier presses, so a sample waits for the one before it
         return (
             self.replay
+            or self.run_history
             or self.loop is not None
             or (
                 self.info is not None
@@ -215,6 +223,9 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
                 raise ValueError(f"memory {memory!r} of state {state!r} has both a checkpoint and notes")
             for level in setup["levels"]:
                 value = config["levels"][level]
+                if isinstance(value, dict) and "spec" in value:
+                    cells.append(run_history_cell(config, state, spec, memory, setup, level, value))
+                    continue
                 options, instruction = (value, None) if isinstance(value, str) else (value.get("options", ""), value.get("instruction"))
                 info = value.get("info") if isinstance(value, dict) else None
                 actor = config["actor"].replace("{options}", options)
@@ -245,6 +256,28 @@ def read_cells(config: dict[str, Any]) -> list[Cell]:
                     )
                 )
     return cells
+
+
+# a level's keys that only a TextRL actor reads, refused with a level's "spec"; the config's "replay" feeds the TextRL record and is left out for it
+_TEXTRL_LEVEL = ("options", "player", "instruction", "info", "window")
+_TEXTRL_MEMORY = ("checkpoint", "notes", "loop", "writes")
+
+
+def run_history_cell(config: dict[str, Any], state: str, spec: dict[str, Any], memory: str, setup: dict[str, Any], level: str, value: dict[str, Any]) -> Cell:
+    # a level whose "spec" is an llmrun player spec (tac expl-5): the plain run-history baseline, its history is the treatment, so nothing of the TextRL actor goes with it
+    player = value["spec"]
+    if not player.startswith("llmrun:"):
+        raise ValueError(f"level {level!r}: a level's spec must be an llmrun player spec (llmrun:...), not {player!r}")
+    refused = [key for key in _TEXTRL_LEVEL if key in value] + [f"memory {key}" for key in _TEXTRL_MEMORY if setup.get(key) is not None]
+    refused += ["config system"] if "system" in config else []
+    if refused:
+        raise ValueError(f"level {level!r} of state {state!r}: an llmrun spec takes none of {', '.join(refused)}")
+    noise = Noise.from_config(config["noise"], spec.get("playout")) if "noise" in config else None
+    cell = Cell(state, memory, level, spec["game"], tuple(spec["actions"]), player, None, epoch_games=config.get("epoch_games"), window=int(config.get("window", 20)), noise=noise)
+    if not cell.state_bandit:
+        # a press needs a result to tell the model; only a state bandit has one here (a bandit's press is drawn from the schedule, not wired for llmrun)
+        raise ValueError(f"level {level!r} of state {state!r}: an llmrun spec needs a state bandit game (state_bandit:...), not {spec['game']!r}")
+    return cell
 
 
 @dataclass(frozen=True)
@@ -312,3 +345,24 @@ def loop_entry(out: Path, cell: Cell, draw: Draw) -> str | None:
         return None
     saved = [read_sample(out, cell, draw.at(k)) for k in range(draw.sample)]
     return SEPARATOR.join(record["loop"]["earned"] for record in saved if record["loop"]["earned"] is not None) or None
+
+
+# the result of a press as llmrun is told it: a state bandit's outcome by its value under best play; a failed move is plybench's "my fail", as in a training game
+_RESULTS = {"won": GameResults.WIN, "drawn": GameResults.DRAW, "lost": GameResults.LOSS}
+
+
+def games_of(saved: list[dict[str, Any]]) -> list[Game]:
+    # the earlier presses of a chain as llmrun's games, in order: each the turn the player kept (its request and answer, not the recorded prompt, which under trace=true is the
+    # whole conversation) and the result line of the press. A failed press is kept, with its answer and "my fail"
+    games = []
+    for record in saved:
+        result = _RESULTS[record["outcome"]] if record["action"] is not None else GameResults.MY_FAIL
+        games.append(Game((Turn.from_dict(record["step"]["turn"]),), ending(result)))
+    return games
+
+
+def earlier_games(out: Path, cell: Cell, draw: Draw) -> list[Game]:
+    # the saved samples before this one in its chain as llmrun's games; none for any other player
+    if not cell.run_history:
+        return []
+    return games_of([read_sample(out, cell, draw.at(k)) for k in range(draw.sample)])

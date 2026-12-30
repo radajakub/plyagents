@@ -41,6 +41,11 @@ With "replay" in the config a loop round records the outcome of the move played 
 (mem-17); "entry": false keeps the entry empty (no lesson earned); "probe": "<player spec>" asks a second actor call each round with the entry alone,
 saved as "probe" and not played.
 
+A level {"spec": "llmrun:model=...,limit=...,system=online"} plays the run-history baseline (tac learn-6, plyagents llmrun) in place of the TextRL actor, on a state
+bandit only: each press of a chain is asked with every earlier press of the chain as one conversation (its request, its answer and its result line, a failed
+press as "my fail"), rebuilt from the saved samples, so its cells are sequential. Nothing of the TextRL actor goes with it (options, instruction, info line,
+notes, checkpoint, loop, writes, the config's system); the config's replay is not fed to it.
+
 A state {"prompt": {"outcomes": ["0", "1", ...]}, "levels": [...]} in place of a game is prompt-only (tac rand-7): each of its levels holds a "prompt"
 template, sent as it is with {u} filled in (no game, no player, no memory) to the config's "model" (plyllm, e.g. vllm:qwen-3.8-27b-fp8:max_tokens=4096)
 with the config's "system" (empty by default), seeded by the sample; the last \\boxed{...} of the answer is read as one of the outcomes, anything else is
@@ -88,8 +93,11 @@ from plyllm import LLM, LLMCallError, LLMMessage, LLMResponse, LLMTokens, ModelC
 from plyllm.response import OutputText
 from pydantic import BaseModel, create_model
 
+from plyagents.llmrun.history import FRAME, Game
+from plyagents.llmrun.player import RunHistoryPlayer, RunUpdate
+from plyagents.llmrun.register import register_players as register_run_history
 from plyagents.testbed import records as stored
-from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_presses, loop_entry, read_cells, read_sample, sample_parts
+from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_games, earlier_presses, games_of, loop_entry, read_cells, read_sample, sample_parts
 from plyagents.testbed.history import chances, info_line, play, replay, simulate, uniform, uses_uniform
 from plyagents.testbed.judge import judge_loop_move, loss_model, loss_prompt, oracle_verdict
 from plyagents.testbed.writes import apply_model, build_entry, loop_written_entry, write_loop_lesson
@@ -110,8 +118,8 @@ REPORT_INTERVAL = 30.0
 
 
 def situation(
-    op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None, entry: str | None = None
-) -> tuple[TurnBasedEngine, TextRLPlayer, InterfaceObservation, list[InterfaceAction], str | None]:
+    op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None, entry: str | None = None, games: list[Game] | None = None
+) -> tuple[TurnBasedEngine, TextRLPlayer | RunHistoryPlayer, InterfaceObservation, list[InterfaceAction], str | None]:
     # the cell's state and a fresh player, as a game seeded with the draw's seed index would have them at this move: seeded, in training mode, its memory restored;
     # the instruction followed by the information line, built from the earlier presses of the replicate
     engine = op.registry.build_engine(op.registry.game_config(cell.game))
@@ -119,6 +127,8 @@ def situation(
     for action in cell.actions:
         engine.game.state.apply_action(action)
     player = op.registry.build_player(engine.game, op.registry.player_config(cell.spec), "i")
+    if isinstance(player, RunHistoryPlayer):
+        return run_history_situation(engine, player, draw, games or [])
     if not isinstance(player, TextRLPlayer):
         raise SystemExit(f"{cell.name}: {cell.spec} is not a TextRL player")
     if cell.instruction is not None and not isinstance(player.actor, LLMActor):
@@ -144,6 +154,21 @@ def situation(
     if cell.instruction is not None and isinstance(player.actor, LLMActor):
         player.actor.prompt.instruction = cell.instruction + (f"\n{info}" if info is not None else "")
     return engine, player, observation, legal, info
+
+
+def run_history_situation(
+    engine: TurnBasedEngine, player: RunHistoryPlayer, draw: Draw, games: list[Game]
+) -> tuple[TurnBasedEngine, RunHistoryPlayer, InterfaceObservation, list[InterfaceAction], None]:
+    # llmrun at the cell's state: seeded and in training mode as a TextRL player is, its buffer the earlier presses of the chain, one game each, in order
+    player.seed(derive_seed(draw.seed_index, player.identifier))
+    player.set_mode(Mode.TRAIN)
+    player.initialize_policy(engine.game, engine.prompt_adapter)
+    for game in games:
+        player.commit(RunUpdate(game))
+    pid = engine.game.get_player()
+    observation = engine.observation_class.from_openspiel(engine.game.get_observation(pid), engine.interface_transformer)
+    legal = [engine.action_class.from_openspiel(move, engine.interface_transformer) for move in engine.game.get_legal_moves(pid)]
+    return engine, player, observation, legal, None
 
 
 def render(cell: Cell, draw: Draw) -> str:
@@ -240,10 +265,10 @@ async def probe_once(op: PlyBench, cell: Cell, draw: Draw, entry: str | None) ->
     }
 
 
-async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None, entry: str | None = None) -> dict[str, Any]:
+async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press] | None = None, entry: str | None = None, games: list[Game] | None = None) -> dict[str, Any]:
     if cell.prompt is not None:
         return await prompt_once(op.llm, cell, draw)
-    engine, player, observation, legal, info = situation(op, cell, draw, earlier, entry)
+    engine, player, observation, legal, info = situation(op, cell, draw, earlier, entry, games)
     output = await player(engine.game, observation, legal)
     record = StepData.from_output(output, **(output.data or {})).to_dict()
     action = output.action.to_llm().string if output.action is not None else None
@@ -306,6 +331,9 @@ def problems_of(op: PlyBench, cell: Cell) -> list[str]:
         _, player, observation, _, _ = situation(op, cell, Draw(0, 0, 1))
     except (ValueError, TypeError) as error:
         return [f"{cell.name}: {type(error).__name__}: {error}"]
+    if isinstance(player, RunHistoryPlayer):
+        # no memory, no counts, no writes: nothing of the TextRL checks applies
+        return []
     key, problems = player.key(observation), []
     if cell.writes is not None:
         try:
@@ -334,6 +362,11 @@ class _EchoLLM:
 
     async def generate(self, model_config, system, messages, output_schema=None, seed=None):
         prompt = messages[-1].content
+        if len(messages) > 1 or FRAME in messages[0].content:
+            # a conversation (llmrun): every message under its role, so the history it was asked with shows; the move is read from the last request
+            self.prompts.append("\n\n".join(f"[{message.role}]\n{message.content}" for message in (system, *messages)))
+            text = "Action: " + re.findall(r"<[^>]+>", prompt.split("legal moves are:")[1])[0]
+            return LLMResponse(provider=model_config.provider, model_string="echo", tokens=LLMTokens(input_tokens=0, output_tokens=0), items=[OutputText([text])], output_text=text)
         if "\\boxed" in prompt or (output_schema is not None and "legal moves are:" not in prompt):
             # a prompt cell: kept, answered with nothing to read
             self.prompts.append(prompt)
@@ -538,9 +571,12 @@ async def run(args: argparse.Namespace) -> None:
     if args.dry_run:
         echo = _EchoLLM()
         register_players(op.registry, cast(LLM, echo))
+        register_run_history(op.registry, cast(LLM, echo))
         for cell in cells:
             # a sequential cell: games 1 to 3 of the first replicate, the earlier presses those of the echo, and the prompt of game 3
             earlier: list[Press] = []
+            # llmrun's chain: the samples of the echo so far, as its games
+            chain: list[dict[str, Any]] = []
             earned: list[str] = []
             # a built entry with the echo (an LLM Apply keeps the notes), not saved
             built = await build_entry(cast(LLM, echo), cell, cell.writes, args.out, save=False) if cell.writes is not None else None
@@ -552,8 +588,10 @@ async def run(args: argparse.Namespace) -> None:
             for sample in range(3 if cell.sequential else 1):
                 entry = built if cell.writes is not None else written if cell.loop is not None and cell.loop.apply is not None else SEPARATOR.join(earned) or None
                 draw = Draw(0, sample, samples, replicates, first)
-                saved = await (prompt_once(cast(LLM, echo), cell, draw) if cell.prompt is not None else sample_once(op, cell, draw, earlier, entry))
+                games = games_of(chain) if cell.run_history else None
+                saved = await (prompt_once(cast(LLM, echo), cell, draw) if cell.prompt is not None else sample_once(op, cell, draw, earlier, entry, games))
                 earlier.append((saved["action"], saved["outcome"]))
+                chain.append(saved)
                 if cell.loop is not None and cell.loop.loss is not None and saved["action"] is not None:
                     shown = loss_prompt(cast(LLM, echo), cell, saved, judged)
                     judged.append(saved)
@@ -605,7 +643,7 @@ async def run(args: argparse.Namespace) -> None:
                 entry, write = await loop_written_entry(op.llm, args.out, cell, draw)
             else:
                 entry = loop_entry(args.out, cell, draw)
-            saved = await sample_once(op, cell, draw, earlier_presses(args.out, cell, draw), entry)
+            saved = await sample_once(op, cell, draw, earlier_presses(args.out, cell, draw), entry, earlier_games(args.out, cell, draw))
             if write is not None:
                 saved["loop"]["write"] = write
             if cell.loop is not None and cell.loop.loss is not None and saved["action"] is not None:

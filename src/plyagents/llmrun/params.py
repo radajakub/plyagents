@@ -8,11 +8,11 @@ from plybench.configs.player_params import CheckpointedParams
 from plybench.utils.text import to_bool
 from plyllm import ModelConfig, Provider
 
-from plyagents.llmrun.history import Cut
+from plyagents.llmrun.history import Cut, System
 from plyagents.textrl.configs.model import ModelSpec
 from plyagents.textrl.utils.options import read_options
 
-_OPTIONS = {"model", "limit", "cut", "window", "tell", "reasoning", "reasoning_text", "trace", "chars_per_token", "observation", "checkpoint"}
+_OPTIONS = {"model", "limit", "cut", "window", "tell", "reasoning", "reasoning_text", "trace", "chars_per_token", "observation", "system", "checkpoint"}
 # the providers whose client sends the reasoning of an earlier answer back
 _REASONING_PROVIDERS = (Provider.VLLM, Provider.OLLAMA)
 CHARS_PER_TOKEN = 3.0
@@ -43,10 +43,12 @@ class RunHistoryParams(CheckpointedParams):
     # what the LLM is shown of the state
     observation: ObservationType = ObservationType.ACTIONS
     checkpoint_path: Path | None = None
+    # the system prompt (history.System): llm, the game's own, as learn-6 ran; online or eval, the TextRL actor's frame of that name
+    system: System = System.LLM
 
     @classmethod
     def from_string(cls, params_string: str) -> RunHistoryParams:
-        # format: model=vllm:qwen-3.8-27b-fp8[thinking_enabled=True,max_tokens=32768],limit=32768[,cut=fit|half|window][,window=N][,tell=true][,reasoning=false][,reasoning_text=false][,trace=false][,chars_per_token=3.0][,observation=actions][,checkpoint=<path>]
+        # format: model=vllm:qwen-3.8-27b-fp8[thinking_enabled=True,max_tokens=32768],limit=32768[,cut=fit|half|window][,window=N][,tell=true][,reasoning=false][,reasoning_text=false][,trace=false][,chars_per_token=3.0][,observation=actions][,system=llm|online|eval][,checkpoint=<path>]
         options = read_options(params_string, _OPTIONS, "llmrun params")
         for required in ("model", "limit"):
             if required not in options:
@@ -75,6 +77,9 @@ class RunHistoryParams(CheckpointedParams):
         observation = ObservationType.from_value(options.get("observation", cls.observation.value))
         if observation is None:
             raise ValueError(f"Invalid llmrun observation {options['observation']!r}; choose from {ObservationType.values()}")
+        system = System.from_value(options.get("system", cls.system.value))
+        if system is None:
+            raise ValueError(f"Invalid llmrun system {options['system']!r}; choose from {System.values()}")
         checkpoint = options.get("checkpoint")
         trace = to_bool(options.get("trace", cls.trace))
         return cls(
@@ -89,6 +94,7 @@ class RunHistoryParams(CheckpointedParams):
             chars_per_token,
             observation,
             Path(checkpoint) if checkpoint else None,
+            system,
         )
 
     def _options(self) -> list[tuple[str, str]]:
@@ -110,6 +116,8 @@ class RunHistoryParams(CheckpointedParams):
             options.append(("chars_per_token", str(self.chars_per_token)))
         if self.observation is not RunHistoryParams.observation:
             options.append(("observation", self.observation.value))
+        if self.system is not RunHistoryParams.system:
+            options.append(("system", self.system.value))
         return options
 
     def to_string(self) -> str:

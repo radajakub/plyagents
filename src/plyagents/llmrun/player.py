@@ -19,8 +19,10 @@ from plybench.trackers.step_data import StepData
 from plybench.utils.seed import SEED_LIMIT
 from plyllm import LLM, FailureKind, LLMCallError, LLMMessage
 
-from plyagents.llmrun.history import FRAME, Game, Turn, estimate, messages, notice, overflow, shrunk, start_of, units
+from plyagents.llmrun.history import FRAME, Game, System, Turn, ending, estimate, messages, notice, overflow, shrunk, start_of, units
 from plyagents.llmrun.params import RunHistoryParams
+from plyagents.textrl.actors.prompt import FRAMES
+from plyagents.textrl.enums import FrameLevel
 
 STATE_FILE = "state.json"
 UPDATE_FILE = "update.json"
@@ -69,9 +71,10 @@ class RunHistoryPlayer(LearnablePlayer[RunUpdate]):
         )
         # the rules stay in front of whatever history is kept; the request of this move is shown alone in the record, the history it was asked with is not copied
         instructions = f"{adapter.head_prompt}\n\n{FRAME}"
-        system = LLMMessage.system(adapter.system_prompt)
-        buffer = units(self._games, self._current, request)
         config = self._config
+        # the game's own system prompt (llm), or the TextRL actor's frame of that name
+        system = LLMMessage.system(adapter.system_prompt if config.system is System.LLM else FRAMES[FrameLevel(config.system.value)])
+        buffer = units(self._games, self._current, request)
         # one seed per move from the player's stream; an unseeded game sends none
         seed = int(self.rng.integers(SEED_LIMIT)) if self.seeded else None
         model = self._config.model.config
@@ -138,8 +141,7 @@ class RunHistoryPlayer(LearnablePlayer[RunUpdate]):
         turns = tuple(Turn.from_dict((step.data or {})["turn"]) for step in game.steps_of(self.player_config))
         if not turns:
             return None
-        result = game.get_result(self.player_config)
-        return RunUpdate(Game(turns, f"Result of your previous game: {result.name.lower().replace('_', ' ')}."))
+        return RunUpdate(Game(turns, ending(game.get_result(self.player_config))))
 
     def commit(self, update: RunUpdate) -> None:
         self._games.append(update.game)
