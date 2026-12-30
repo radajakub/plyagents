@@ -67,3 +67,23 @@ def test_show_prints_a_loop_sample_with_its_entry_verdict_lesson_and_probe(tmp_p
         assert "[lesson earned]\nKeep playing <C1R1>.\n[probe] <C1R1>" in out
     finally:
         use_store(None)
+
+
+def test_show_prints_the_tokens_of_each_chain_and_press(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    # a run-history cell's prompt grows press by press: the chain line is followed by its input tokens at the first and last press, and each press shows its call
+    monkeypatch.chdir(tmp_path)
+    use_store(FileStore())
+    try:
+        cell = "W1D_s_M0_H"
+        calls = [("<C3>", "lost", 900, 4000, None), ("<C4>", "won", 2100, 6000, None), (None, None, 3300, 5000, "unparseable")]
+        for sample, (action, outcome, used, written, failure) in enumerate(calls):
+            record = {"cell": cell, "replicate": 0, "game": sample + 1, "action": action, "outcome": outcome, "info": None, "step": {}}
+            record |= {"input_tokens": used, "output_tokens": written, "failure": failure}
+            records.put(Path("analysis/run"), record, cell, "replicate_0", f"sample_{sample}.json")
+        monkeypatch.setattr(sys, "argv", ["plyagents-testbed", "show", "--results", "analysis/run", "--cells", cell, "--replicates", "0", "--games", "3"])
+        main()
+        out = capsys.readouterr().out
+        assert "   r0 (W 1, D 0, L 1, F 1): C3:L C4:W -:F\n      tokens: input 900 at the first press, 3300 at the last, max 3300; output mean 5000, max 6000\n" in out
+        assert f"--- {cell} r0 game 3: None None (input 3300, output 5000 tokens; failure unparseable)\n" in out
+    finally:
+        use_store(None)

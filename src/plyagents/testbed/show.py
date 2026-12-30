@@ -32,6 +32,15 @@ def chain_line(replicate: int, samples: list[dict[str, Any]]) -> str:
     return f"   r{replicate} (W {counts['W']}, D {counts['D']}, L {counts['L']}, F {counts['F']}): {' '.join(marks)}"
 
 
+def tokens_line(samples: list[dict[str, Any]]) -> str | None:
+    # a chain's tokens per call: input at its first and last press and the largest (a run-history player's prompt grows), output mean and largest; None for records without them
+    inputs = [int(record["input_tokens"]) for record in samples if record.get("input_tokens") is not None]
+    outputs = [int(record["output_tokens"]) for record in samples if record.get("output_tokens") is not None]
+    if not inputs or not outputs:
+        return None
+    return f"      tokens: input {inputs[0]} at the first press, {inputs[-1]} at the last, max {max(inputs)}; output mean {sum(outputs) / len(outputs):.0f}, max {max(outputs)}"
+
+
 def press_text(record: dict[str, Any]) -> str:
     # a game cell keeps the player's step data under "step" (reasoning, answer, prompt); the results a counts level shows are in the prompt, not "info"
     step = record.get("step") or {}
@@ -47,8 +56,11 @@ def press_text(record: dict[str, Any]) -> str:
         else ""
     )
     probe = f"\n[probe] {record['probe']['action']}" if record.get("probe") else ""
+    # the call's tokens and why a failed move failed, when the record has them
+    failure = f"; failure {record['failure']}" if record.get("failure") else ""
+    call = f" (input {record['input_tokens']}, output {record.get('output_tokens')} tokens{failure})" if record.get("input_tokens") is not None else ""
     return (
-        f"\n--- {record['cell']} r{record.get('replicate', 0)} game {record['game']}: {record['action']} {record.get('outcome')}\n"
+        f"\n--- {record['cell']} r{record.get('replicate', 0)} game {record['game']}: {record['action']} {record.get('outcome')}{call}\n"
         f"[information line]\n{record.get('info') or results or '-'}\n[reasoning]\n{reasoning or '-'}\n[answer]\n{answer or '-'}{loop}{probe}"
     )
 
@@ -62,6 +74,9 @@ def printed(args: argparse.Namespace) -> None:
         for replicate in sorted(chains):
             chains[replicate].sort(key=lambda record: record["game"])
             print(chain_line(replicate, chains[replicate]))
+            tokens = tokens_line(chains[replicate])
+            if tokens is not None:
+                print(tokens)
         for replicate in args.replicates:
             for record in chains.get(replicate, []):
                 if args.games is None or record["game"] in args.games:
