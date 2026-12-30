@@ -189,3 +189,12 @@ def test_the_analysis_counts_the_lessons_written_without_a_comparison(capsys: py
     }
     loops(["s"], records, {"s": {"<a>"}}, np.random.default_rng(0))
     assert "lessons without a comparison (no other move in the history) 0.33 [0.33, 0.33] (n 3)" in capsys.readouterr().out
+
+
+def test_the_actor_model_option_reads_the_priors_actor_spec() -> None:
+    # mem-22: --actor-model replaces the model of a prior actor spec llm[model=<model>{options}]; another form is refused by the build
+    from plyagents.testbed.memory import ACTOR_SPEC
+
+    assert ACTOR_SPEC.fullmatch("llm[model=gemini:gemini-3.5-flash-lite[thinking_enabled=True]{options}]") is not None
+    assert ACTOR_SPEC.fullmatch("llm[model=vllm:qwen-3.8-27b-fp8[thinking_enabled=True,reasoning_effort=medium,max_tokens=32768]{options}]") is not None
+    assert ACTOR_SPEC.fullmatch("textrl:actor=llm[model=x]") is None

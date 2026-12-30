@@ -133,6 +133,10 @@ NOISE = (
 )
 
 
+# an actor spec whose model --actor-model can replace (mem-22): llm[model=<model>{options}]
+ACTOR_SPEC = re.compile(r"llm\[model=.+\{options\}\]")
+
+
 def config(states: dict[str, dict[str, Any]], samples: int, first_seed: int, meta: dict[str, Any], actor: str, levels: dict[str, str] | None = None) -> dict[str, Any]:
     # the levels of the actor (mem-17: the loop's actor with the explore and results lines); the first is the baseline; None: E alone, as before
     levels = levels or {LEVEL: OPTIONS}
@@ -304,7 +308,13 @@ def loop(args: argparse.Namespace) -> None:
     earlier = json.loads(args.states_from.read_text())
     cache = load_or_solve(engine_at(op.registry, next(iter(earlier["states"].values()))["game"], []).game)
     # the probe (mem-17): a second actor call each round with the entry alone, given as the actor's options and written as a player spec
-    probe = {"probe": f"textrl:actor={prior_config['actor'].replace('{options}', args.probe)}"} if args.probe else {}
+    # the actor (mem-22): the prior config's, or with --actor-model the same spec with that model (the prior config names the model it was run with)
+    actor = prior_config["actor"]
+    if args.actor_model:
+        if ACTOR_SPEC.fullmatch(actor) is None:
+            raise SystemExit(f"--actor-model needs the prior's actor as llm[model=<model>{{options}}], not {actor!r}")
+        actor = f"llm[model={args.actor_model}{{options}}]"
+    probe = {"probe": f"textrl:actor={actor.replace('{options}', args.probe)}"} if args.probe else {}
     states: dict[str, dict[str, Any]] = {}
     for name, spec in earlier["states"].items():
         engine, _, numbers, best = best_moves(op.registry, spec["game"], spec["actions"], cache)
@@ -345,10 +355,11 @@ def loop(args: argparse.Namespace) -> None:
     meta |= {"oracle_critic": True} if args.oracle_critic else {}
     meta |= {"explore": args.explore} if args.explore else {}
     meta |= {"neutral_writes": True} if args.neutral_writes else {}
+    meta |= {"actor_model": args.actor_model} if args.actor_model else {}
     meta |= ({"levels": levels} if levels else {}) | ({"no_entry": True} if args.no_entry else {}) | ({"probe": args.probe} if args.probe else {})
     # the results line (counts=results) shows the earlier rounds of the chain, fed to the actor's record before each sample (replay)
     replay = {"replay": True} if levels and any("counts=results" in options for options in levels.values()) else {}
-    out = config(states, args.rounds, args.first_seed, meta, prior_config["actor"], levels) | {"replicates": args.chains} | replay
+    out = config(states, args.rounds, args.first_seed, meta, actor, levels) | {"replicates": args.chains} | replay
     args.out.write_text(json.dumps(out, indent=1) + "\n")
     print(f"{len(states)} states, p {list(args.p)}, {args.chains} chains of {args.rounds} rounds each; wrote {args.out}")
 
@@ -898,6 +909,7 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     four.add_argument("--levels", nargs="+", help="the actor's levels as NAME=OPTIONS (mem-17), e.g. XE=,frame=online,explore=generic; default E=,frame=eval")
     four.add_argument("--no-entry", action="store_true", help="also a memory loop<p>_noentry whose entry stays empty: the actor sees only its results line (mem-17)")
     four.add_argument("--probe", help="the options of a second actor call each round with the entry alone (mem-17), e.g. ,frame=eval; not played")
+    four.add_argument("--actor-model", help="the actor's model in place of the prior config's (mem-22), e.g. vllm:qwen-3.8-27b-fp8[thinking_enabled=True,reasoning_effort=medium]")
     four.add_argument("--neutral-writes", action="store_true", help="a judged round without a lesson sends the loss's reason to the Apply in place of a lesson (mem-21)")
     four.add_argument("--explore", help="code picks the move played in place of the actor (mem-16): etc or epsilon[e=0.3]; the actor's choice is kept")
     four.add_argument("--first-seed", type=int, default=5000)
