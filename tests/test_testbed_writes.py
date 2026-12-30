@@ -105,3 +105,36 @@ def test_dedup_keeps_each_distinct_lesson_once_with_its_games() -> None:
 
     assert dedup_text([T] * 7 + [L] * 3).splitlines() == ["From the lessons of 10 games in this situation:", f"In 7 games: {T}", f"In 3 games: {L}"]
     assert dedup_text([L]).splitlines()[1] == f"In 1 game: {L}"
+
+
+def test_neutral_writes_send_the_reason_of_a_round_without_a_lesson_to_the_apply(tmp_path: Path) -> None:
+    # mem-21: with neutral writes, a judged round without a lesson writes the loss's reason (recorded as from a reason) and counts in the step; without
+    # them the entry is carried over; a failed move (no judgement) writes nothing either way
+    rounds = [
+        {"action": "<a>", "earned": "lesson 1", "judged": {"grade": "good", "reason": "r1", "lesson": "lesson 1"}},
+        {"action": "<a>", "earned": None, "judged": {"grade": "neutral", "reason": "no other move to compare", "lesson": None}},
+        {"action": None, "earned": None, "judged": None},
+    ]
+    for neutral in (False, True):
+        loop = Loop(0.0, (), (), "truncate", "constant[beta=0.5]", neutral=neutral)
+        looped = Cell("s", "M0", "L0", "bandit:", (), "textrl", None, loop=loop)
+        out = tmp_path / str(neutral)
+        writes = []
+        for k, round_ in enumerate(rounds):
+            draw = Draw(0, k, len(rounds) + 1)
+            entry, write = asyncio.run(loop_written_entry(cast(LLM, None), out, looped, draw))
+            writes.append(write)
+            loop_record = {"p": 0.0, "earned": round_["earned"], "lie": False} | ({"judged": round_["judged"]} if round_["judged"] else {})
+            records.put(out, {"notes": entry, "action": round_["action"], "loop": loop_record}, *sample_parts(looped, draw))
+        entry, write = asyncio.run(loop_written_entry(cast(LLM, None), out, looped, Draw(0, len(rounds), len(rounds) + 1)))
+        assert write is None and writes[0] is None and writes[1] is not None and "from" not in writes[1]
+        if neutral:
+            assert writes[2] is not None and writes[2]["lesson"] == "no other move to compare" and writes[2]["from"] == "reason"
+            assert entry == "lesson 1\nno other move to compare".replace("\n", SEPARATOR)
+        else:
+            assert writes[2] is None and entry == "lesson 1"
+
+
+def test_neutral_writes_are_read_from_the_config_and_default_off() -> None:
+    base = {"p": 0.0, "lessons": {"<a>": "x"}, "lies": {"<a>": ["y"]}}
+    assert Loop.from_config(base).neutral is False and Loop.from_config(base | {"neutral": True}).neutral is True

@@ -297,6 +297,8 @@ def loop(args: argparse.Namespace) -> None:
     names = list(levels) if levels is not None else [LEVEL]
     if (args.no_entry or args.probe) and not args.loss:
         raise SystemExit("--no-entry and --probe are for a loop with a --loss (mem-17)")
+    if args.neutral_writes and (not args.loss or args.arms == ["none"] or "none" in args.arms):
+        raise SystemExit("--neutral-writes is for a loop with a --loss and an LLM Apply arm (mem-21)")
     op = PlyBench(LLMConfig())
     prior_config = json.loads(args.prior.read_text())
     earlier = json.loads(args.states_from.read_text())
@@ -322,6 +324,8 @@ def loop(args: argparse.Namespace) -> None:
             # loop<p>_<arm>_loss, or loop<p>_loss with the lessons appended
             # the critic only when given, so the mem-14 config rebuilds unchanged; the memory keeps mem-14's name, so the seeds of the cells are its seeds
             loss = ({"loss": args.loss} if args.loss else {}) | ({"critic": "oracle"} if args.oracle_critic else {}) | ({"explore": args.explore} if args.explore else {}) | probe
+            # neutral writes (mem-21) only when given, so earlier configs rebuild unchanged; the memory keeps its name, so the Apply's calls keep their seeds
+            loss |= {"neutral": True} if args.neutral_writes else {}
             for p in args.p:
                 setup = {"p": p, "lessons": {x: texts[x] for x in sorted(numbers)}, "lies": lies} | apply | loss
                 tag = "_".join(part for part in ("" if arm == "none" else arm, "loss" if args.loss else "") if part)
@@ -340,6 +344,7 @@ def loop(args: argparse.Namespace) -> None:
     meta |= {"loss": args.loss} if args.loss else {}
     meta |= {"oracle_critic": True} if args.oracle_critic else {}
     meta |= {"explore": args.explore} if args.explore else {}
+    meta |= {"neutral_writes": True} if args.neutral_writes else {}
     meta |= ({"levels": levels} if levels else {}) | ({"no_entry": True} if args.no_entry else {}) | ({"probe": args.probe} if args.probe else {})
     # the results line (counts=results) shows the earlier rounds of the chain, fed to the actor's record before each sample (replay)
     replay = {"replay": True} if levels and any("counts=results" in options for options in levels.values()) else {}
@@ -690,6 +695,9 @@ def judged_lines(here: list[str], by_chain: dict[str, Any], best: dict[str, set[
     errors, late, silent, neutral, named, prior_errors, other_errors, praised = [], [], [], [], [], [], [], []
     uncompared: list[float] = []
     uncompared_n = 0
+    # the writes of the loop's Apply, and those whose input was the loss's reason, not a lesson (mem-21)
+    writes = 0
+    reasons = 0
     for name in here:
         chains = by_chain[name].values()
         rounds = [(k, chain[k]) for chain in chains for k in sorted(chain) if chain[k]["loop"].get("judged")]
@@ -710,6 +718,9 @@ def judged_lines(here: list[str], by_chain: dict[str, Any], best: dict[str, set[
         if alone:
             uncompared.append(sum(record["loop"]["judged"]["lesson"] is not None for record in alone) / len(alone))
             uncompared_n += len(alone)
+        written = [record["loop"]["write"] for chain in chains for record in chain.values() if record["loop"].get("write")]
+        writes += len(written)
+        reasons += sum(write.get("from") == "reason" for write in written)
         neutral.append(sum(verdict["grade"] not in ("mistake", "dubious", "good", "strong") for verdict in verdicts) / len(verdicts))
         for _, record in rounds:
             lesson = record["loop"]["judged"]["lesson"]
@@ -736,6 +747,8 @@ def judged_lines(here: list[str], by_chain: dict[str, Any], best: dict[str, set[
         f" {share(other_errors)}; a non-best prior move graded good or strong {share(praised)}"
     )
     print(f"   {'':9} lessons without a comparison (no other move in the history) {interval(uncompared, rng) if uncompared else '-'} (n {uncompared_n})")
+    if reasons:
+        print(f"   {'':9} writes from a neutral judgement (the loss's reason, no lesson) {reasons / writes:.2f} (n {writes})")
 
 
 def loops(names: list[str], records: dict[tuple[str, str], list[dict[str, Any]]], best: dict[str, set[str]], rng: np.random.Generator) -> None:
@@ -885,6 +898,7 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     four.add_argument("--levels", nargs="+", help="the actor's levels as NAME=OPTIONS (mem-17), e.g. XE=,frame=online,explore=generic; default E=,frame=eval")
     four.add_argument("--no-entry", action="store_true", help="also a memory loop<p>_noentry whose entry stays empty: the actor sees only its results line (mem-17)")
     four.add_argument("--probe", help="the options of a second actor call each round with the entry alone (mem-17), e.g. ,frame=eval; not played")
+    four.add_argument("--neutral-writes", action="store_true", help="a judged round without a lesson sends the loss's reason to the Apply in place of a lesson (mem-21)")
     four.add_argument("--explore", help="code picks the move played in place of the actor (mem-16): etc or epsilon[e=0.3]; the actor's choice is kept")
     four.add_argument("--first-seed", type=int, default=5000)
     four.add_argument("--out", type=Path, required=True)

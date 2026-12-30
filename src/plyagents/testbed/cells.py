@@ -37,6 +37,9 @@ class Loop:
     entry: bool = True
     # the player spec of a second actor call each round with the entry alone, not played (mem-17's probe of what the entry holds); None: no probe
     probe: str | None = None
+    # whether a judged round without a lesson sends the loss's reason to the Apply in place of a lesson (mem-21), so neutral evidence reaches the notes;
+    # False: only rounds with a lesson write (the asymmetric step of mem-14 to mem-20)
+    neutral: bool = False
 
     def __post_init__(self) -> None:
         if self.explore is not None and self.explore != "etc" and EPSILON.fullmatch(self.explore) is None:
@@ -57,6 +60,7 @@ class Loop:
             setup.get("explore"),
             bool(setup.get("entry", True)),
             setup.get("probe"),
+            bool(setup.get("neutral", False)),
         )
 
     def earned(self, draw: Draw, state: str, action: str) -> tuple[str, bool]:

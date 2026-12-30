@@ -43,11 +43,23 @@ async def loop_written_entry(llm: LLM, out: Path, cell: Cell, draw: Draw) -> tup
         return None, None
     saved = [read_sample(out, cell, draw.at(k)) for k in range(draw.sample)]
     before = saved[-1]
-    if before["loop"]["earned"] is None:
+    text = loop_input(cell, before)
+    if text is None:
         return before["notes"], None
-    index = sum(record["loop"]["earned"] is not None for record in saved[:-1])
-    entry, write = await write_loop_lesson(llm, cell, draw, before["notes"] or "", before["loop"]["earned"], index)
-    return entry or None, write
+    index = sum(loop_input(cell, record) is not None for record in saved[:-1])
+    entry, write = await write_loop_lesson(llm, cell, draw, before["notes"] or "", text, index)
+    # a write from a neutral judgement (mem-21) says so; a lesson's write is recorded as before
+    return entry or None, write | ({"from": "reason"} if before["loop"]["earned"] is None else {})
+
+
+def loop_input(cell: Cell, record: dict[str, Any]) -> str | None:
+    # what a saved round gives the loop's Apply: the lesson it earned; with neutral writes (mem-21), when it earned none, the loss's reason of its
+    # judgement; None: nothing to write (no lesson and no neutral writes, a failed move, or a round not judged)
+    assert cell.loop is not None
+    if record["loop"]["earned"] is not None:
+        return record["loop"]["earned"]
+    judged = record["loop"].get("judged")
+    return judged["reason"] if cell.loop.neutral and judged and judged.get("reason") else None
 
 
 def read_entry(out: Path, cell: Cell) -> dict[str, Any] | None:
