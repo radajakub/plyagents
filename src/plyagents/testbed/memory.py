@@ -84,6 +84,8 @@ from plyllm import LLMConfig
 from plyagents.testbed import jobs
 from plyagents.testbed import records as stored
 from plyagents.testbed.cells import Loop
+from plyagents.testbed.history import state_game
+from plyagents.testbed.noise import playout_tables
 from plyagents.testbed.states import lessons, without_answer
 from plyagents.testbed.stats import difference, interval
 from plyagents.textrl.apply.base import SEPARATOR
@@ -359,7 +361,17 @@ def loop(args: argparse.Namespace) -> None:
     meta |= ({"levels": levels} if levels else {}) | ({"no_entry": True} if args.no_entry else {}) | ({"probe": args.probe} if args.probe else {})
     # the results line (counts=results) shows the earlier rounds of the chain, fed to the actor's record before each sample (replay)
     replay = {"replay": True} if levels and any("counts=results" in options for options in levels.values()) else {}
-    out = config(states, args.rounds, args.first_seed, meta, actor, levels) | {"replicates": args.chains} | replay
+    # play-out results (mem-23): the result of each move at each round's seed index, and the expected values, per state; only when given, so earlier
+    # configs rebuild unchanged
+    noise: dict[str, Any] = {}
+    if args.playout is not None:
+        seeds = list(range(args.first_seed, args.first_seed + args.chains * args.rounds))
+        games = {name: state_game(spec["game"], spec["actions"]) for name, spec in states.items()}
+        for name, tables in playout_tables(games, args.playout, args.playouts, seeds, args.workers).items():
+            states[name]["playout"] = tables
+        noise = {"noise": {"playout": args.playout, "playouts": args.playouts}}
+        meta |= noise
+    out = config(states, args.rounds, args.first_seed, meta, actor, levels) | {"replicates": args.chains} | replay | noise
     args.out.write_text(json.dumps(out, indent=1) + "\n")
     print(f"{len(states)} states, p {list(args.p)}, {args.chains} chains of {args.rounds} rounds each; wrote {args.out}")
 
@@ -913,6 +925,9 @@ def build_arguments(commands: argparse._SubParsersAction) -> None:
     four.add_argument("--neutral-writes", action="store_true", help="a judged round without a lesson sends the loss's reason to the Apply in place of a lesson (mem-21)")
     four.add_argument("--explore", help="code picks the move played in place of the actor (mem-16): etc or epsilon[e=0.3]; the actor's choice is kept")
     four.add_argument("--first-seed", type=int, default=5000)
+    four.add_argument("--playout", type=float, help="a round's result is one play-out, both sides optimal but random with this probability (mem-23), not the value under best play")
+    four.add_argument("--playouts", type=int, default=2000, help="with --playout: play-outs per move for the expected values")
+    four.add_argument("--workers", type=int, default=1, help="with --playout: build this many states at once, each in its own process")
     four.add_argument("--out", type=Path, required=True)
     four.set_defaults(run=loop)
     five = commands.add_parser("budget", help="write the budget pass's config (mem-6)")

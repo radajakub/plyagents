@@ -98,7 +98,7 @@ from plyagents.llmrun.player import RunHistoryPlayer, RunUpdate
 from plyagents.llmrun.register import register_players as register_run_history
 from plyagents.testbed import records as stored
 from plyagents.testbed.cells import Cell, Draw, Press, Writes, earlier_games, earlier_presses, games_of, loop_entry, read_cells, read_sample, sample_parts
-from plyagents.testbed.history import chances, info_line, play, replay, simulate, uniform, uses_uniform
+from plyagents.testbed.history import chances, info_line, loop_result, play, replay, simulate, uniform, uses_uniform
 from plyagents.testbed.judge import judge_loop_move, loss_model, loss_prompt, oracle_verdict
 from plyagents.testbed.writes import apply_model, build_entry, loop_written_entry, write_loop_lesson
 from plyagents.textrl.actors.llm import LLMActor
@@ -241,10 +241,15 @@ async def prompt_once(llm: LLM, cell: Cell, draw: Draw) -> dict[str, Any]:
 OUTCOMES = {1.0: "won", 0.0: "drawn", -1.0: "lost"}
 
 
-def loop_outcome(cell: Cell, action: str | None) -> str | None:
+def loop_outcome(cell: Cell, draw: Draw, legal: list[InterfaceAction], action: str | None) -> str | None:
     # with replay a loop round records the outcome of the move played (won, drawn, lost: its value under best play, from the oracle lesson), so the
-    # results line of the next rounds shows it; without replay, or for a failed move, none (as before mem-17)
-    if cell.loop is None or not cell.replay or action is None:
+    # results line of the next rounds shows it; without replay, or for a failed move, none (as before mem-17). With noise (mem-23) the outcome is one
+    # play-out of the move, recorded with or without replay, as the loss reads it
+    if cell.loop is None or action is None:
+        return None
+    if cell.noise is not None:
+        return loop_result(cell, draw, next(move.number for move in legal if move.to_llm().string == action))
+    if not cell.replay:
         return None
     return OUTCOMES[oracle_verdict(dict(cell.loop.lessons)[action])[1]]
 
@@ -279,7 +284,7 @@ async def sample_once(op: PlyBench, cell: Cell, draw: Draw, earlier: list[Press]
         action, record = forced, record | {"action": forced}
     played = play(cell, draw, [move.to_llm().string for move in legal], action)
     # a loop whose actor sees its results line (mem-17, replay): the round's outcome is the move's value under best play, the value the loss sees
-    outcome = played[0] if played is not None else loop_outcome(cell, action)
+    outcome = played[0] if played is not None else loop_outcome(cell, draw, legal, action)
     earned = cell.loop.earned(draw, cell.state, action) if cell.loop is not None and cell.loop.entry and action is not None else None
     probed = {"probe": await probe_once(op, cell, draw, entry)} if cell.loop is not None and cell.loop.probe is not None and cell.loop.entry else {}
     return (

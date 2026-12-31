@@ -7,6 +7,8 @@ From a state-bandit config (expl-5's main run) it writes a config with the same 
   seed index the run uses (replicates x samples), so a run looks results up and solves nothing.
 --choose-eps E1 E2 ... prints, for each EPS, the expected values (--rule-playouts play-outs) and whether the best move by solved value is still the best, then the
 largest EPS that keeps it in at least --rule-min states (expl-6's rule), and writes no config.
+--choose-eps also takes a loop config (testbed build memory loop; its states through their path, mem-23); a loop's play-out results are built by
+`build memory loop --playout`, not here.
 As a plyservice scripts job: --out keeps the printed text, --config-out (under analysis/) the config, --check --json the plan.
 
 Example:
@@ -28,7 +30,7 @@ from typing import Any
 from plybench.common.provenance import provenance
 
 from plyagents.testbed import jobs
-from plyagents.testbed.history import clear_playouts, playout, playout_seed, playout_values, state_values
+from plyagents.testbed.history import bandit_game, clear_playouts, playout, playout_seed, playout_values, state_values
 
 
 def best(values: tuple[float, ...] | list[float]) -> set[int]:
@@ -42,7 +44,8 @@ def choose_eps(config: dict[str, Any], candidates: list[float], playouts: int, a
         kept[eps] = 0
         for name, spec in config["states"].items():
             start = time.time()
-            solved, expected = state_values(spec["game"]), playout_values(spec["game"], eps, playouts)
+            game = bandit_game(spec)
+            solved, expected = state_values(game), playout_values(game, eps, playouts)
             same = best(expected) <= best(solved) and bool(best(expected))
             kept[eps] += same
             print(f"eps {eps}: {name}: solved {list(solved)} expected {[round(v, 3) for v in expected]} best kept {same} ({time.time() - start:.1f} s)", flush=True)
@@ -60,7 +63,8 @@ def state_tables(game: str, eps: float, playouts: int, seeds: list[int]) -> dict
     values = playout_values(game, eps, playouts)
     results = [[playout(game, move, eps, playout_seed(seed, move)) for move in range(count)] for seed in seeds]
     clear_playouts()
-    return {"values": list(values), "results": results}
+    # the first row's seed index, when not 0 (a loop's first_seed, mem-23), so expl-6's tables are written as before
+    return {"values": list(values), "results": results} | ({"first_seed": seeds[0]} if seeds and seeds[0] != 0 else {})
 
 
 def _timed_tables(game: str, eps: float, playouts: int, seeds: list[int]) -> tuple[dict[str, Any], float]:

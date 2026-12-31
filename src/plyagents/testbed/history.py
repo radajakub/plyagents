@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from functools import cache
+from typing import Any
 
 import numpy as np
 import pyspiel as sp
@@ -12,7 +14,7 @@ from plybench.games.builtins import register_builtin_games
 from plybench.registry import Registry
 from plybench.utils.seed import derive_seed
 
-from plyagents.testbed.cells import Cell, Draw, Press
+from plyagents.testbed.cells import Cell, Draw, Noise, Press
 from plyagents.textrl.critics.tabular import TabularCritic
 from plyagents.textrl.model.table import Sample, TableUpdate
 from plyagents.textrl.player import TextRLPlayer
@@ -101,13 +103,40 @@ def noisy_result(cell: Cell, seed_index: int, button: int) -> float:
     # the result of a press of a noisy state bandit (expl-6), drawn from the seed index, so the actor and the reference policies get the same result for the same
     # move at the same press: "random", the solved result or, with probability p, a uniform one; "playout", one play-out
     assert cell.noise is not None
-    if cell.noise.kind == "random":
-        if outcome_number(seed_index) < cell.noise.p:
+    return game_result(cell.noise, cell.game, seed_index, button)
+
+
+def game_result(noise: Noise, game: str, seed_index: int, button: int) -> float:
+    # noisy_result of a state-bandit game string (a loop's state through state_game, mem-23)
+    if noise.kind == "random":
+        if outcome_number(seed_index) < noise.p:
             return (0.0, 0.5, 1.0)[int(np.random.default_rng(derive_seed(seed_index, "noise")).integers(3))]
-        return state_values(cell.game)[button]
-    if cell.noise.results is not None:
-        return cell.noise.results[seed_index][button]
-    return playout(cell.game, button, cell.noise.p, playout_seed(seed_index, button))
+        return state_values(game)[button]
+    if noise.results is not None:
+        return noise.results[seed_index - noise.first_seed][button]
+    return playout(game, button, noise.p, playout_seed(seed_index, button))
+
+
+def state_game(game: str, actions: Sequence[int]) -> str:
+    # a loop's state (its game spec and the actions that reach it) as the state-bandit game the play-out code takes (mem-23); a game with parameters is refused,
+    # as state_bandit names the inner game alone
+    name, _, params = game.partition(":")
+    if params:
+        raise ValueError(f"a loop state with play-out results needs a game without parameters, not {game!r}")
+    return f"state_bandit:game={name},path={';'.join(str(action) for action in actions)}"
+
+
+def bandit_game(spec: dict[str, Any]) -> str:
+    # a config state's game for the play-out code: a state bandit's own, or a loop state's through state_game
+    return spec["game"] if spec["game"].startswith("state_bandit:") else state_game(spec["game"], spec["actions"])
+
+
+def loop_result(cell: Cell, draw: Draw, number: int) -> str:
+    # mem-23: the round's result of a loop move (its action number) under the cell's noise: won, drawn or lost, one play-out by the seed index and the move's
+    # index in the state's legal actions, the index the tables use
+    assert cell.noise is not None
+    game = state_game(cell.game, cell.actions)
+    return RESULTS[game_result(cell.noise, game, draw.seed_index, subtree(game)[0].legal_actions().index(number))]
 
 
 def press_value(cell: Cell, seed_index: int, button: int, probability: float) -> float:

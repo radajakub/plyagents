@@ -131,6 +131,8 @@ class Noise:
     playouts: int = 2000
     values: tuple[float, ...] | None = None
     results: tuple[tuple[float, ...], ...] | None = None
+    # the seed index of the results table's first row (the config's first_seed; a table without it starts at 0, as expl-6's)
+    first_seed: int = 0
 
     @classmethod
     def from_config(cls, value: dict[str, Any], tables: dict[str, Any] | None = None) -> Noise:
@@ -139,7 +141,8 @@ class Noise:
         if "playout" in value:
             values = tuple(float(x) for x in tables["values"]) if tables is not None else None
             results = tuple(tuple(float(x) for x in row) for row in tables["results"]) if tables is not None else None
-            return cls("playout", float(value["playout"]), int(value.get("playouts", 2000)), values, results)
+            first = int(tables.get("first_seed", 0)) if tables is not None else 0
+            return cls("playout", float(value["playout"]), int(value.get("playouts", 2000)), values, results, first)
         raise ValueError(f"unknown noise {value!r}; known: {{'random': p}}, {{'playout': eps, 'playouts': n}}")
 
 

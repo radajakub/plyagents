@@ -36,13 +36,22 @@ def oracle_verdict(lesson: str) -> tuple[str, float]:
     return GRADES[match.group(1)], RESULTS[match.group(2)]
 
 
-def loop_history(earlier: list[dict[str, Any]], lessons: dict[str, str]) -> KeyCounts:
-    # the moves played in the chain's earlier rounds at this state and their outcomes (each a game continued with best play), in the order first played;
-    # a failed move played nothing
+# a recorded loop outcome on the loss's scale (the move's value under best play: +1, 0, -1)
+VALUES = {"won": 1.0, "drawn": 0.0, "lost": -1.0}
+
+
+def round_value(record: dict[str, Any], lessons: dict[str, str], noisy: bool = False) -> float:
+    # the result the loss is shown for a round: the move's value under best play, or with noise (mem-23) the round's recorded play-out
+    return VALUES[record["outcome"]] if noisy else oracle_verdict(lessons[record["action"]])[1]
+
+
+def loop_history(earlier: list[dict[str, Any]], lessons: dict[str, str], noisy: bool = False) -> KeyCounts:
+    # the moves played in the chain's earlier rounds at this state and their outcomes (each a game continued with best play, or with noise one play-out),
+    # in the order first played; a failed move played nothing
     counts: dict[str, MoveCounts] = {}
     for record in earlier:
         if record["action"] is not None:
-            counts[record["action"]] = counts.get(record["action"], MoveCounts()).plus(oracle_verdict(lessons[record["action"]])[1])
+            counts[record["action"]] = counts.get(record["action"], MoveCounts()).plus(round_value(record, lessons, noisy))
     return counts
 
 
@@ -72,8 +81,9 @@ def loss_prompt(llm: LLM, cell: Cell, saved: dict[str, Any], earlier: list[dict[
     loss = ACTOR_LOSSES.build(ACTOR_LOSSES.config(cell.loop.loss), Services(llm, lambda game: False))
     assert isinstance(loss, LLMActorLoss), f"the loop's loss {cell.loop.loss!r} is not the LLM actor loss"
     step, lessons = TextRLStep.from_dict(saved["step"]), dict(cell.loop.lessons)
-    outcome, assessments = oracle_verdict(lessons[saved["action"]])[1], [loop_assessment(cell, step)]
-    history = {step.key: loop_history(earlier, lessons)}
+    noisy = cell.noise is not None
+    outcome, assessments = round_value(saved, lessons, noisy), [loop_assessment(cell, step)]
+    history = {step.key: loop_history(earlier, lessons, noisy)}
     return loss.system_prompt(assessments) + "\n\n" + loss.step_prompt(0, [step], assessments, outcome, history)
 
 
@@ -84,8 +94,10 @@ async def judge_loop_move(llm: LLM, cell: Cell, draw: Draw, saved: dict[str, Any
     loss = ACTOR_LOSSES.build(ACTOR_LOSSES.config(cell.loop.loss), Services(llm, lambda game: False))
     step = TextRLStep.from_dict(saved["step"])
     lessons = dict(cell.loop.lessons)
-    grade, outcome = oracle_verdict(lessons[saved["action"]])
-    counts = loop_history(earlier, lessons)
+    grade, best_play = oracle_verdict(lessons[saved["action"]])
+    noisy = cell.noise is not None
+    outcome = round_value(saved, lessons, noisy)
+    counts = loop_history(earlier, lessons, noisy)
     recorded: list[LLMCall] = []
     calls = Calls(llm, derive_seed(cell.name, draw.replicate, "loss", draw.sample), recorded.append)
     assessment = loop_assessment(cell, step)
@@ -102,6 +114,8 @@ async def judge_loop_move(llm: LLM, cell: Cell, draw: Draw, saved: dict[str, Any
             "outcome": outcome,
             "history": history_text(counts),
         }
+        # with noise (mem-23) the move's value under best play beside the play-out shown, so a lesson drawn from a misleading game can be counted
+        | ({"best_play": best_play} if cell.noise is not None else {})
         | critic
         | {"calls": [call.to_dict() for call in recorded]}
     )
