@@ -8,7 +8,8 @@
     testbed analyse memory | bandit | policy ...               analyse saved samples: the memory line, bandit play (expl), a stated policy (rand)
     testbed show --results <folder> --cells <cell> ...          print saved samples: one line per chain, chosen presses in full (read only)
 
-Each command's own --help describes its config and measures. Installed as `plyagents-testbed` (also `python scripts/testbed.py`, `python -m plyagents.testbed.cli`). Examples:
+--notify (before the command: plyagents-testbed --notify sample ...) pushes when the command starts, ends or crashes, with its duration (clankers, NTFY_*
+in .env); for runs by hand, or a plyservice job at notify progress that asks for it. Each command's own --help describes its config and measures. Installed as `plyagents-testbed` (also `python scripts/testbed.py`, `python -m plyagents.testbed.cli`). Examples:
     uv run plyagents-testbed sample --config experiments/actor_checks/perfect_memory_loop.json --out analysis/tac_actor_checks/perfect_memory_loop --check
     uv run plyagents-testbed build memory loop --prior experiments/actor_checks/perfect_memory_prior.json \\
         --states-from experiments/actor_checks/perfect_memory.json --out experiments/actor_checks/perfect_memory_loop.json
@@ -21,6 +22,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import AbstractContextManager, nullcontext
+
+import clankers
+from clankers.core.models import describe
+from plybench.cli.shared import warn_if_unconfigured
 
 from plyagents.testbed import bandit, explore, memory, noise, policy, prompts, sampling, show
 
@@ -28,6 +34,7 @@ from plyagents.testbed import bandit, explore, memory, noise, policy, prompts, s
 def main() -> None:
     raw = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(prog="plyagents-testbed", description=__doc__, formatter_class=raw)
+    parser.add_argument("--notify", action="store_true", help="push when the command starts, ends or crashes (needs NTFY_URL and NTFY_TOPIC)")
     commands = parser.add_subparsers(dest="command", required=True)
     sample = commands.add_parser("sample", help="sample the actor in fixed states", description=sampling.__doc__, formatter_class=raw)
     sampling.arguments(sample)
@@ -42,10 +49,17 @@ def main() -> None:
     bandit.arguments(analyse.add_parser("bandit", help="bandit play (expl)", description=bandit.__doc__, formatter_class=raw))
     policy.arguments(analyse.add_parser("policy", help="a stated stochastic policy (rand)", description=policy.__doc__, formatter_class=raw))
     args = parser.parse_args()
-    if args.command == "sample":
-        asyncio.run(sampling.run(args))
-    else:
-        args.run(args)
+    # a check or a dry run answers at once: nothing to push
+    notify: AbstractContextManager[object] = nullcontext()
+    if args.notify and not (getattr(args, "check", False) or getattr(args, "dry_run", False)):
+        warn_if_unconfigured()
+        label = " ".join(["testbed", args.command, *[str(part) for part in (getattr(args, "line", None), getattr(args, "pass_", None)) if part]])
+        notify = clankers.Engage(label, failure=lambda error: f"{label} crashed: {describe(error)}")
+    with notify:
+        if args.command == "sample":
+            asyncio.run(sampling.run(args))
+        else:
+            args.run(args)
 
 
 if __name__ == "__main__":
